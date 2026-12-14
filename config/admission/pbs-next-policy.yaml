@@ -1,0 +1,131 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: pbs-next-pod-policy
+spec:
+  failurePolicy: Fail
+
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: pbs-next
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+
+  matchConditions:
+    - name: exclude-controller
+      expression: >-
+        request.userInfo.username !=
+        'system:serviceaccount:pbs-next:pbs-next-controller'
+
+  variables:
+    - name: annotations
+      expression: "has(object.metadata.annotations) ? object.metadata.annotations : {}"
+
+    - name: oldAnnotations
+      expression: "oldObject != null && has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}"
+
+  validations:
+    - expression: >-
+        request.operation != 'CREATE' ||
+        (has(object.metadata.labels) &&
+        'pbs-next.io/managed' in object.metadata.labels &&
+        object.metadata.labels['pbs-next.io/managed'] == 'true')
+      message: "PBS NEXT managed label is required"
+
+    - expression: >-
+        request.operation != 'CREATE' ||
+        (has(object.spec.schedulingGates) &&
+        object.spec.schedulingGates.exists(g,
+        g.name == 'pbs-next.io/allocation'))
+      message: "PBS NEXT scheduling gate is required"
+
+    - expression: >-
+        request.operation != 'CREATE' ||
+        !has(object.spec.nodeName) ||
+        object.spec.nodeName == ''
+      message: "Direct nodeName assignment is forbidden"
+
+    - expression: >-
+        request.operation != 'CREATE' ||
+        variables.annotations.all(k,
+        !k.startsWith('pbs-next.io/'))
+      message: "PBS NEXT annotations are controller-managed"
+
+    - expression: >-
+        request.operation != 'UPDATE' ||
+        !has(oldObject.spec.schedulingGates) ||
+        !oldObject.spec.schedulingGates.exists(g,
+        g.name == 'pbs-next.io/allocation') ||
+        (has(object.spec.schedulingGates) &&
+        object.spec.schedulingGates.exists(g,
+        g.name == 'pbs-next.io/allocation'))
+      message: "Only PBS NEXT Controller can remove allocation gate"
+
+    - expression: >-
+        request.operation != 'UPDATE' ||
+        (variables.annotations.all(k,
+        !k.startsWith('pbs-next.io/') ||
+        (k in variables.oldAnnotations &&
+        variables.annotations[k] == variables.oldAnnotations[k])) &&
+        variables.oldAnnotations.all(k,
+        !k.startsWith('pbs-next.io/') ||
+        k in variables.annotations))
+      message: "PBS NEXT allocation annotations cannot be modified"
+
+
+    - expression: >-
+        request.operation != 'UPDATE' ||
+        (
+        (has(oldObject.metadata.labels) &&
+        'pbs-next.io/managed' in oldObject.metadata.labels &&
+        oldObject.metadata.labels['pbs-next.io/managed'] == 'true')
+        ==
+        (has(object.metadata.labels) &&
+        'pbs-next.io/managed' in object.metadata.labels &&
+        object.metadata.labels['pbs-next.io/managed'] == 'true')
+        )
+      message: "PBS NEXT managed label cannot be changed"
+
+    - expression: >-
+        request.operation != 'CREATE' ||
+        !has(object.metadata.finalizers) ||
+        !object.metadata.finalizers.exists(f,
+        f == 'pbs-next.io/placeholder')
+      message: "PBS NEXT finalizer is controller-managed"
+
+    - expression: >-
+        request.operation != 'UPDATE' ||
+        (
+        (has(oldObject.metadata.finalizers) &&
+        oldObject.metadata.finalizers.exists(f,
+        f == 'pbs-next.io/placeholder'))
+        ==
+        (has(object.metadata.finalizers) &&
+        object.metadata.finalizers.exists(f,
+        f == 'pbs-next.io/placeholder'))
+        )
+      message: "PBS NEXT finalizer cannot be modified"
+
+    - expression: >-
+        !has(object.spec.serviceAccountName) ||
+        object.spec.serviceAccountName != 'pbs-next-controller'
+      message: "Controller service account is reserved"
+
+    - expression: >-
+        !has(object.spec.schedulerName) ||
+        object.spec.schedulerName == 'default-scheduler'
+      message: "Only default scheduler is allowed"
+
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: pbs-next-pod-policy-binding
+spec:
+  policyName: pbs-next-pod-policy
+  validationActions:
+    - Deny

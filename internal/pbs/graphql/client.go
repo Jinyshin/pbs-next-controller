@@ -1,0 +1,148 @@
+// Package graphql implements PBS Job operations over the GraphQL Web API.
+package graphql
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptrace"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"pbs-next-controller/internal/pbs"
+)
+
+type Client struct {
+	endpoint string
+	token    string
+	http     *http.Client
+}
+
+func NewClient(endpoint, token string, caPEM []byte, timeout time.Duration) (*Client, error) {
+	u, err := url.Parse(endpoint)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return nil, errors.New("PBS GraphQL endpoint must be an HTTPS URL without credentials, query or fragment")
+	}
+	token = strings.TrimSpace(token)
+	if token == "" || strings.ContainsAny(token, " \r\n\t") {
+		return nil, errors.New("invalid PBS bearer token")
+	}
+	if timeout <= 0 {
+		return nil, errors.New("PBS HTTP timeout must be positive")
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(caPEM) {
+		return nil, errors.New("invalid PBS CA certificate")
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	return &Client{endpoint: endpoint, token: token, http: &http.Client{
+		Transport: transport, Timeout: timeout,
+		// Never resend a mutation or forward PBS credentials to a redirect target.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}}, nil
+}
+
+type envelope struct {
+	Data   json.RawMessage
+	Errors []struct {
+		Message    string
+		Path       []any
+		Extensions struct{ Code string }
+	}
+}
+
+func (c *Client) Execute(ctx context.Context, operationName, query string, variables any, result any) error {
+	body, err := json.Marshal(map[string]any{"operationName": operationName, "query": query, "variables": variables})
+	if err != nil {
+		return fmt.Errorf("%s encode request: %w", operationName, err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("%s build request: %w", operationName, err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+c.token)
+	mutation := operationName == "SubmitJob" || operationName == "DeleteJob"
+	var sent atomic.Bool
+	if mutation {
+		trace := &httptrace.ClientTrace{WroteHeaders: func() { sent.Store(true) }}
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), trace))
+	}
+	uncertain := func(err error) error {
+		if mutation {
+			return fmt.Errorf("%w: %w", pbs.ErrUncertain, err)
+		}
+		return err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		err = fmt.Errorf("%s HTTP transport: %w", operationName, err)
+		if sent.Load() {
+			return uncertain(err)
+		}
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		err := fmt.Errorf("%s HTTP status %d", operationName, resp.StatusCode)
+		switch {
+		case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+			return fmt.Errorf("%w: %w", err, pbs.ErrPermission)
+		case resp.StatusCode >= 500 || resp.StatusCode == http.StatusRequestTimeout:
+			return uncertain(err)
+		default:
+			return err
+		}
+	}
+	// Pages contain at most 50 Jobs. Bound the bytes retained on a broken response.
+	const limit = 16 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return uncertain(fmt.Errorf("%s read response: %w", operationName, err))
+	}
+	if len(raw) > limit {
+		return uncertain(fmt.Errorf("%s: %w: response exceeds %d bytes", operationName, pbs.ErrProtocol, limit))
+	}
+	var out envelope
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return uncertain(fmt.Errorf("%s decode GraphQL envelope: %w: %w", operationName, pbs.ErrProtocol, err))
+	}
+	if len(out.Errors) > 0 {
+		var msgs []string
+		var denied, deleteExecutionError bool
+		for _, e := range out.Errors {
+			msgs = append(msgs, strings.ReplaceAll(e.Message, c.token, "[redacted]"))
+			authError := e.Extensions.Code == "UNAUTHENTICATED" || e.Extensions.Code == "FORBIDDEN"
+			denied = denied || authError
+			// A result-field error can propagate to data:null after PBS accepted the delete.
+			// Denial at the mutation root itself is a permission failure.
+			if operationName == "DeleteJob" && len(e.Path) > 0 && e.Path[0] == "deleteJob" && (!authError || len(e.Path) > 1) {
+				deleteExecutionError = true
+			}
+		}
+		err := fmt.Errorf("%s GraphQL errors: %s", operationName, strings.Join(msgs, "; "))
+		if denied {
+			err = fmt.Errorf("%w: %w", err, pbs.ErrPermission)
+		}
+		if deleteExecutionError || (!denied && len(out.Data) > 0 && string(out.Data) != "null") {
+			return uncertain(err)
+		}
+		return err
+	}
+	if len(out.Data) == 0 || string(out.Data) == "null" {
+		return uncertain(fmt.Errorf("%s: %w: missing data", operationName, pbs.ErrProtocol))
+	}
+	if err := json.Unmarshal(out.Data, result); err != nil {
+		return uncertain(fmt.Errorf("%s decode GraphQL data: %w: %w", operationName, pbs.ErrProtocol, err))
+	}
+	return nil
+}

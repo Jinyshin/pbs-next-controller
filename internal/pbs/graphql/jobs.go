@@ -1,0 +1,152 @@
+package graphql
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+
+	"pbs-next-controller/internal/pbs"
+)
+
+var _ pbs.JobClient = (*Client)(nil)
+
+func (c *Client) SubmitJob(ctx context.Context, req pbs.JobRequest) (pbs.JobID, error) {
+	if err := req.Validate(); err != nil {
+		return "", err
+	}
+	input := map[string]any{
+		"name":          req.Name,
+		"queue":         map[string]string{"name": req.Queue},
+		"remoteCommand": "/bin/sleep",
+		"commandArgs":   []string{strconv.Itoa(req.SleepSeconds)},
+		"resourcesRequested": map[string]any{
+			"taskCount":                 map[string]int{"min": 1, "max": 1},
+			"jobPlacement":              2,
+			"jobPlacementRescGroupName": "vnode",
+			"tasksResources": []map[string]any{{
+				"index": "0",
+				"slots": 1,
+				"customResources": []map[string]string{{
+					"name":  "k8s_cpu",
+					"value": strconv.Itoa(req.K8sCPU),
+				}},
+			}},
+			"jobResources": map[string]any{"index": "", "wallClockTime": req.WalltimeSeconds},
+		},
+	}
+	var data struct{ CreateJob payload }
+	if err := c.Execute(ctx, "SubmitJob", submitQuery, map[string]any{"input": input}, &data); err != nil {
+		return "", submitError(req, err)
+	}
+	if e := data.CreateJob.Error; e != nil {
+		return "", e.asError("SubmitJob", c.token)
+	}
+	job, err := data.CreateJob.Node.job("")
+	if err != nil {
+		return "", submitError(req, fmt.Errorf("%w: SubmitJob: %w", pbs.ErrUncertain, err))
+	}
+	return job.ID, nil
+}
+
+func submitError(req pbs.JobRequest, err error) error {
+	if errors.Is(err, pbs.ErrUncertain) {
+		return fmt.Errorf("check Job name %q, owner and submission time before retry: %w", req.Name, err)
+	}
+	return err
+}
+
+func (c *Client) GetJob(ctx context.Context, id pbs.JobID) (pbs.Job, error) {
+	if err := id.Validate(); err != nil {
+		return pbs.Job{}, err
+	}
+	var data struct{ Job payload }
+	if err := c.Execute(ctx, "GetJob", getQuery, map[string]any{"id": id}, &data); err != nil {
+		return pbs.Job{}, err
+	}
+	if e := data.Job.Error; e != nil {
+		return pbs.Job{}, e.asError("GetJob", c.token)
+	}
+	job, err := data.Job.Node.job(id)
+	if err != nil {
+		return pbs.Job{}, fmt.Errorf("GetJob: %w", err)
+	}
+	return job, nil
+}
+
+func (c *Client) ListJobs(ctx context.Context) ([]pbs.Job, error) {
+	jobs := []pbs.Job{}
+	vars := map[string]any{"count": 50}
+	seen := map[string]bool{}
+	for {
+		var data struct{ Jobs jobsPage }
+		if err := c.Execute(ctx, "ListJobs", listQuery, vars, &data); err != nil {
+			return nil, err
+		}
+		page := data.Jobs
+		if page.Edges == nil || page.PageInfo.HasNextPage == nil {
+			return nil, fmt.Errorf("ListJobs: %w: missing edges or hasNextPage", pbs.ErrProtocol)
+		}
+		for _, edge := range page.Edges {
+			job, err := edge.Node.job("")
+			if err != nil {
+				return nil, fmt.Errorf("ListJobs: %w", err)
+			}
+			jobs = append(jobs, job)
+		}
+		if !*page.PageInfo.HasNextPage {
+			return jobs, nil
+		}
+		cursor := page.PageInfo.EndCursor
+		if strings.TrimSpace(cursor) == "" || seen[cursor] {
+			return nil, fmt.Errorf("ListJobs: %w: missing or repeated page cursor", pbs.ErrProtocol)
+		}
+		seen[cursor] = true
+		vars["from"] = cursor
+	}
+}
+
+func (c *Client) DeleteJob(ctx context.Context, id pbs.JobID) (pbs.DeleteResult, error) {
+	if err := id.Validate(); err != nil {
+		return "", err
+	}
+	result, err := c.requestDelete(ctx, id)
+	if !errors.Is(err, pbs.ErrUncertain) {
+		return result, err
+	}
+	if ctx.Err() != nil {
+		return "", fmt.Errorf("%w; recheck Job %s after cancellation", err, id)
+	}
+	job, readErr := c.GetJob(ctx, id)
+	if readErr != nil {
+		return "", fmt.Errorf("%w; recheck of Job %s failed: %v", err, id, readErr)
+	}
+	state := "unknown"
+	if job.StateCode != nil {
+		state = strconv.Itoa(*job.StateCode)
+	}
+	return "", fmt.Errorf("%w; rechecked Job %s, state=%s", err, id, state)
+}
+
+// requestDelete sends exactly one mutation. The caller can inspect the Job if
+// the response does not confirm what happened.
+func (c *Client) requestDelete(ctx context.Context, id pbs.JobID) (pbs.DeleteResult, error) {
+	var data struct{ DeleteJob payload }
+	if err := c.Execute(ctx, "DeleteJob", deleteQuery, map[string]any{"id": id}, &data); err != nil {
+		return "", err
+	}
+	if e := data.DeleteJob.Error; e != nil {
+		if e.JobID != "" && e.JobID != id {
+			return "", fmt.Errorf("DeleteJob: %w: %w: error references another Job: %v", pbs.ErrUncertain, pbs.ErrProtocol, e.asError("DeleteJob", c.token))
+		}
+		if e.ErrorCode.String() == "15139" && strings.EqualFold(strings.TrimSpace(e.ErrorMessage), "Job has finished") {
+			return pbs.DeleteAlreadyFinished, nil
+		}
+		return "", e.asError("DeleteJob", c.token)
+	}
+	if _, err := data.DeleteJob.Node.job(id); err != nil {
+		return "", fmt.Errorf("DeleteJob: %w: %w", pbs.ErrUncertain, err)
+	}
+	return pbs.DeleteRequested, nil
+}

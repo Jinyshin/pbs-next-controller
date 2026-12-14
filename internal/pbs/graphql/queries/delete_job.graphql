@@ -1,0 +1,6 @@
+mutation DeleteJob($id: String!) {
+  deleteJob(jobId: $id, input: {}) {
+    node { jobId name }
+    error { jobId errorCode errorMessage }
+  }
+}

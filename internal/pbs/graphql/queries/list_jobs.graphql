@@ -1,0 +1,6 @@
+query ListJobs($count: Int!, $from: Cursor) {
+  jobs(count: $count, from: $from) {
+    edges { node { jobId name owner status { state } remoteCommand commandArgs } }
+    pageInfo { hasNextPage endCursor }
+  }
+}

@@ -1,0 +1,6 @@
+query GetJob($id: String!) {
+  job(jobId: $id) {
+    node { jobId name owner status { state } remoteCommand commandArgs }
+    error { errorCode errorMessage }
+  }
+}

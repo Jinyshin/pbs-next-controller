@@ -1,0 +1,41 @@
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: pbs-next-worker-pool
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: NotIn
+          values: ["pbs-next", "kube-system"]
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["pods"]
+  validations:
+    - expression: >-
+        request.operation != 'CREATE' ||
+        !has(object.spec.nodeName) ||
+        !(object.spec.nodeName in ['worker01', 'worker02'])
+      message: "Direct assignment to PBS workers is forbidden"
+
+    - expression: >-
+        !has(object.spec.tolerations) ||
+        !object.spec.tolerations.exists(t,
+        (has(t.key) && t.key == 'pbs-next.io/dedicated') ||
+        ((!has(t.key) || t.key == '') &&
+        has(t.operator) && t.operator == 'Exists' &&
+        (!has(t.effect) || t.effect == '' ||
+        t.effect == 'NoSchedule')))
+      message: "PBS worker toleration is reserved"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: pbs-next-worker-pool-binding
+spec:
+  policyName: pbs-next-worker-pool
+  validationActions: ["Deny"]

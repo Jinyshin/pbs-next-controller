@@ -1,0 +1,145 @@
+package controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+
+	"pbs-next-controller/internal/pbs"
+	"pbs-next-controller/internal/translator"
+
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+)
+
+var errAllocationLost = errors.New("PBS allocation lost")
+
+func (r *PodReconciler) checkActiveAllocation(
+	ctx context.Context,
+	pod *corev1.Pod,
+) error {
+
+	id := pbs.JobID(pod.Annotations[JobIDKey])
+	worker := pod.Annotations[WorkerKey]
+
+	if id == "" || worker == "" ||
+		pod.Annotations[IntentKey] != string(pod.UID) {
+		return fmt.Errorf(
+			"Pod %s has invalid allocation metadata", pod.Name)
+	}
+
+	cpu, err := translator.RequestedCPU(pod)
+	if err != nil {
+		return err
+	}
+
+	allocation, err := r.Allocation.GetAllocation(ctx, id)
+
+	if errors.Is(err, pbs.ErrNotFound) {
+		return fmt.Errorf("%w: job %s", errAllocationLost, id)
+	}
+
+	if err != nil {
+		return fmt.Errorf("cannot verify PBS job %s: %w", id, err)
+	}
+
+	if allocation.Status != "allocated" ||
+		allocation.JobID != id ||
+		allocation.K8sCPU != cpu ||
+		allocation.Worker != worker {
+		return fmt.Errorf("%w: job %s", errAllocationLost, id)
+	}
+
+	if pod.Spec.NodeName != "" &&
+		pod.Spec.NodeName != worker {
+		return fmt.Errorf("%w: worker mismatch", errAllocationLost)
+	}
+
+	node := &corev1.Node{}
+
+	if err := r.Reader.Get(ctx,
+		client.ObjectKey{Name: worker}, node,
+	); err != nil {
+		return err
+	}
+
+	ready := false
+
+	for _, condition := range node.Status.Conditions {
+		if condition.Type == corev1.NodeReady {
+			ready = condition.Status == corev1.ConditionTrue
+		}
+	}
+
+	if !ready {
+		return fmt.Errorf("worker %s is not ready", worker)
+	}
+
+	obj := &unstructured.Unstructured{}
+	obj.SetGroupVersionKind(allocationGVK)
+
+	if err := r.Reader.Get(ctx, client.ObjectKey{
+		Namespace: pod.Namespace,
+		Name:      "pod-" + string(pod.UID),
+	}, obj); err != nil {
+		return err
+	}
+
+	nodeUID, _, err := unstructured.NestedString(
+		obj.Object, "status", "nodeUID",
+	)
+	if err != nil {
+		return err
+	}
+
+	if nodeUID == "" || nodeUID != string(node.UID) {
+		return fmt.Errorf("worker UID mismatch")
+	}
+
+	return nil
+}
+
+func (r *PodReconciler) checkActiveAllocations(
+	ctx context.Context,
+) error {
+
+	pods := &corev1.PodList{}
+
+	if err := r.Reader.List(
+		ctx, pods, client.InNamespace(Namespace),
+	); err != nil {
+		return err
+	}
+
+	for _, pod := range pods.Items {
+		if pod.Labels[Managed] != "true" &&
+			!controllerutil.ContainsFinalizer(&pod, Finalizer) {
+			continue
+		}
+
+		if terminal(&pod) {
+			if controllerutil.ContainsFinalizer(&pod, Finalizer) {
+				return fmt.Errorf(
+					"Pod %s release not confirmed", pod.Name)
+			}
+			continue
+		}
+
+		if hasGate(&pod) {
+			if pod.Annotations[IntentKey] != "" &&
+				pod.Annotations[JobIDKey] == "" {
+				return fmt.Errorf(
+					"Pod %s submission uncertain", pod.Name)
+			}
+			continue
+		}
+
+		if err := r.checkActiveAllocation(ctx, &pod); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}

@@ -1,0 +1,74 @@
+package pbs
+
+import (
+	"errors"
+	"regexp"
+	"strings"
+)
+
+type JobID string
+
+var jobIDPattern = regexp.MustCompile(`^[0-9]+\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$`)
+
+func (id JobID) Validate() error {
+	if !jobIDPattern.MatchString(string(id)) {
+		return errors.New("expected full PBS job ID in number.server format")
+	}
+	return nil
+}
+
+type JobRequest struct {
+	Name, Queue                           string
+	K8sCPU, SleepSeconds, WalltimeSeconds int
+}
+
+func (r JobRequest) Validate() error {
+	if strings.TrimSpace(r.Name) == "" || strings.TrimSpace(r.Queue) == "" {
+		return errors.New("job name and queue are required")
+	}
+	if r.K8sCPU <= 0 || r.SleepSeconds <= 0 || r.WalltimeSeconds <= 0 {
+		return errors.New("k8s-cpu, sleep-seconds and walltime-seconds must be positive")
+	}
+	return nil
+}
+
+type Job struct {
+	ID            JobID    `json:"jobId"`
+	Name          string   `json:"name"`
+	Owner         string   `json:"owner"`
+	StateCode     *int     `json:"stateCode"`
+	RemoteCommand string   `json:"remoteCommand"`
+	CommandArgs   []string `json:"commandArgs"`
+}
+
+type DeleteResult string
+
+const (
+	DeleteRequested       DeleteResult = "requested"
+	DeleteAlreadyFinished DeleteResult = "already_finished"
+)
+
+type AllocationResult struct {
+	JobID        JobID  `json:"jobId"`
+	PBSState     string `json:"pbsState"`
+	Status       string `json:"status"`
+	VNode        string `json:"vnode,omitempty"`
+	Worker       string `json:"worker,omitempty"`
+	NCPUs        int    `json:"ncpus,omitempty"`
+	K8sCPU       int    `json:"k8sCpu,omitempty"`
+	RawExecVNode string `json:"rawExecVNode,omitempty"`
+}
+
+type VNode struct {
+	Name            string `json:"name"`
+	Worker          string `json:"worker"`
+	Mom             string `json:"mom"`
+	State           string `json:"state"`
+	AvailableK8sCPU int    `json:"availableK8sCpu"`
+	AssignedK8sCPU  int    `json:"assignedK8sCpu"`
+}
+
+type NodeUpdate struct {
+	VNode  string
+	K8sCPU int
+}

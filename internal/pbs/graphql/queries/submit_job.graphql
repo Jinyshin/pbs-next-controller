@@ -1,0 +1,6 @@
+mutation SubmitJob($input: JobInput!) {
+  createJob(input: $input) {
+    node { jobId status { state } }
+    error { errorCode errorMessage }
+  }
+}
