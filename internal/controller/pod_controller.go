@@ -20,10 +20,11 @@ import (
 )
 
 const (
-	Namespace = "pbs-next"
-	GateName  = "pbs-next.io/allocation"
-	Managed   = "pbs-next.io/managed"
-	Finalizer = "pbs-next.io/placeholder"
+	Namespace     = "pbs-next"
+	UserNamespace = "pbs-next-user"
+	GateName      = "pbs-next.io/allocation"
+	Managed       = "pbs-next.io/managed"
+	Finalizer     = "pbs-next.io/placeholder"
 
 	IntentKey = "pbs-next.io/submit-intent"
 	JobIDKey  = "pbs-next.io/job-id"
@@ -61,7 +62,7 @@ func (r *PodReconciler) Reconcile(
 	logger := ctrl.LoggerFrom(ctx)
 	wait := ctrl.Result{RequeueAfter: 3 * time.Second}
 
-	if req.Namespace != Namespace {
+	if req.Namespace != Namespace && req.Namespace != UserNamespace {
 		return ctrl.Result{}, nil
 	}
 

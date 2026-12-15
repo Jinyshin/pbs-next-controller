@@ -1,0 +1,31 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: batch-test
+  namespace: pbs-next
+spec:
+  parallelism: 1
+  completions: 1
+  backoffLimit: 0
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      containers:
+        - name: compute
+          image: busybox:1.36
+          command:
+            - /bin/sh
+            - -c
+            - |
+              echo "Batch computation started"
+              hostname
+              sleep 40
+              echo "Batch computation completed"
+          resources:
+            requests:
+              cpu: "4"
+              memory: "128Mi"
+            limits:
+              cpu: "4"
+              memory: "128Mi"

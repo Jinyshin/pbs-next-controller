@@ -107,10 +107,16 @@ func (r *PodReconciler) checkActiveAllocations(
 
 	pods := &corev1.PodList{}
 
-	if err := r.Reader.List(
-		ctx, pods, client.InNamespace(Namespace),
-	); err != nil {
-		return err
+	for _, namespace := range []string{Namespace, UserNamespace} {
+		namespacePods := &corev1.PodList{}
+
+		if err := r.Reader.List(
+			ctx, namespacePods, client.InNamespace(namespace),
+		); err != nil {
+			return err
+		}
+
+		pods.Items = append(pods.Items, namespacePods.Items...)
 	}
 
 	for _, pod := range pods.Items {
