@@ -20,14 +20,23 @@ func (id JobID) Validate() error {
 type JobRequest struct {
 	Name, Queue                           string
 	K8sCPU, SleepSeconds, WalltimeSeconds int
+	HoldUntilReleased                     bool
 }
 
 func (r JobRequest) Validate() error {
 	if strings.TrimSpace(r.Name) == "" || strings.TrimSpace(r.Queue) == "" {
 		return errors.New("job name and queue are required")
 	}
-	if r.K8sCPU <= 0 || r.SleepSeconds <= 0 || r.WalltimeSeconds <= 0 {
-		return errors.New("k8s-cpu, sleep-seconds and walltime-seconds must be positive")
+	if r.K8sCPU <= 0 {
+		return errors.New("k8s-cpu must be positive")
+	}
+
+	if r.HoldUntilReleased {
+		if r.SleepSeconds != 0 || r.WalltimeSeconds < 0 {
+			return errors.New("invalid hold-until-released request")
+		}
+	} else if r.SleepSeconds <= 0 || r.WalltimeSeconds <= 0 {
+		return errors.New("sleep-seconds and walltime-seconds must be positive")
 	}
 	return nil
 }

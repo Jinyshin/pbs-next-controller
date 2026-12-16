@@ -7,8 +7,10 @@ spec:
 
   matchConstraints:
     namespaceSelector:
-      matchLabels:
-        kubernetes.io/metadata.name: pbs-next
+      matchExpressions:
+        - key: kubernetes.io/metadata.name
+          operator: In
+          values: ["pbs-next", "pbs-next-user"]
     resourceRules:
       - apiGroups: [""]
         apiVersions: ["v1"]

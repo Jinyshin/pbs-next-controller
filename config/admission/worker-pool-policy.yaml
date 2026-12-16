@@ -23,13 +23,20 @@ spec:
       message: "Direct assignment to PBS workers is forbidden"
 
     - expression: >-
+        (request.namespace == 'pbs-next-user' &&
+        request.userInfo.username ==
+        'system:serviceaccount:pbs-next:pbs-next-controller') ||
         !has(object.spec.tolerations) ||
-        !object.spec.tolerations.exists(t,
-        (has(t.key) && t.key == 'pbs-next.io/dedicated') ||
+        object.spec.tolerations.all(t,
+        !((has(t.key) && t.key == 'pbs-next.io/dedicated') ||
         ((!has(t.key) || t.key == '') &&
         has(t.operator) && t.operator == 'Exists' &&
         (!has(t.effect) || t.effect == '' ||
-        t.effect == 'NoSchedule')))
+        t.effect == 'NoSchedule'))) ||
+        (request.namespace == 'pbs-next-user' &&
+        request.operation == 'UPDATE' &&
+        has(oldObject.spec.tolerations) &&
+        oldObject.spec.tolerations.exists(o, o == t)))
       message: "PBS worker toleration is reserved"
 ---
 apiVersion: admissionregistration.k8s.io/v1

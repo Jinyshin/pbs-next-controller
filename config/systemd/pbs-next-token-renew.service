@@ -1,0 +1,7 @@
+[Unit]
+Description=Renew PBS NEXT Kubernetes ServiceAccount Token
+After=k3s.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pbs-next-renew-token

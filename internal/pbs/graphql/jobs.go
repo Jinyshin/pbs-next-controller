@@ -16,26 +16,7 @@ func (c *Client) SubmitJob(ctx context.Context, req pbs.JobRequest) (pbs.JobID, 
 	if err := req.Validate(); err != nil {
 		return "", err
 	}
-	input := map[string]any{
-		"name":          req.Name,
-		"queue":         map[string]string{"name": req.Queue},
-		"remoteCommand": "/bin/sleep",
-		"commandArgs":   []string{strconv.Itoa(req.SleepSeconds)},
-		"resourcesRequested": map[string]any{
-			"taskCount":                 map[string]int{"min": 1, "max": 1},
-			"jobPlacement":              2,
-			"jobPlacementRescGroupName": "vnode",
-			"tasksResources": []map[string]any{{
-				"index": "0",
-				"slots": 1,
-				"customResources": []map[string]string{{
-					"name":  "k8s_cpu",
-					"value": strconv.Itoa(req.K8sCPU),
-				}},
-			}},
-			"jobResources": map[string]any{"index": "", "wallClockTime": req.WalltimeSeconds},
-		},
-	}
+	input := buildSubmitInput(req)
 	var data struct{ CreateJob payload }
 	if err := c.Execute(ctx, "SubmitJob", submitQuery, map[string]any{"input": input}, &data); err != nil {
 		return "", submitError(req, err)
@@ -48,6 +29,43 @@ func (c *Client) SubmitJob(ctx context.Context, req pbs.JobRequest) (pbs.JobID, 
 		return "", submitError(req, fmt.Errorf("%w: SubmitJob: %w", pbs.ErrUncertain, err))
 	}
 	return job.ID, nil
+}
+
+func buildSubmitInput(req pbs.JobRequest) map[string]any {
+	sleepArg := strconv.Itoa(req.SleepSeconds)
+	if req.HoldUntilReleased {
+		sleepArg = "infinity"
+	}
+
+	input := map[string]any{
+		"name":          req.Name,
+		"queue":         map[string]string{"name": req.Queue},
+		"remoteCommand": "/bin/sleep",
+		"commandArgs":   []string{sleepArg},
+		"resourcesRequested": map[string]any{
+			"taskCount":                 map[string]int{"min": 1, "max": 1},
+			"jobPlacement":              2,
+			"jobPlacementRescGroupName": "vnode",
+			"tasksResources": []map[string]any{{
+				"index": "0",
+				"slots": 1,
+				"customResources": []map[string]string{{
+					"name":  "k8s_cpu",
+					"value": strconv.Itoa(req.K8sCPU),
+				}},
+			}},
+		},
+	}
+
+	if req.WalltimeSeconds > 0 {
+		resources := input["resourcesRequested"].(map[string]any)
+		resources["jobResources"] = map[string]any{
+			"index":         "",
+			"wallClockTime": req.WalltimeSeconds,
+		}
+	}
+
+	return input
 }
 
 func submitError(req pbs.JobRequest, err error) error {

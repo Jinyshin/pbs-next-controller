@@ -20,10 +20,11 @@ import (
 )
 
 const (
-	Namespace = "pbs-next"
-	GateName  = "pbs-next.io/allocation"
-	Managed   = "pbs-next.io/managed"
-	Finalizer = "pbs-next.io/placeholder"
+	Namespace     = "pbs-next"
+	UserNamespace = "pbs-next-user"
+	GateName      = "pbs-next.io/allocation"
+	Managed       = "pbs-next.io/managed"
+	Finalizer     = "pbs-next.io/placeholder"
 
 	IntentKey = "pbs-next.io/submit-intent"
 	JobIDKey  = "pbs-next.io/job-id"
@@ -61,7 +62,7 @@ func (r *PodReconciler) Reconcile(
 	logger := ctrl.LoggerFrom(ctx)
 	wait := ctrl.Result{RequeueAfter: 3 * time.Second}
 
-	if req.Namespace != Namespace {
+	if req.Namespace != Namespace && req.Namespace != UserNamespace {
 		return ctrl.Result{}, nil
 	}
 
@@ -216,12 +217,9 @@ func (r *PodReconciler) Reconcile(
 		return ctrl.Result{}, err
 	}
 
-	// 제한된 PoC Workload만 허용
-	if pod.Spec.RestartPolicy != corev1.RestartPolicyNever ||
-		pod.Spec.ActiveDeadlineSeconds == nil ||
-		*pod.Spec.ActiveDeadlineSeconds > 300 {
-		return ctrl.Result{}, fmt.Errorf(
-			"PoC requires restartPolicy Never and activeDeadlineSeconds <= 300")
+	// Allow workload lifetime to follow the Pod.
+	if pod.Spec.RestartPolicy != corev1.RestartPolicyNever {
+		return ctrl.Result{}, fmt.Errorf("restartPolicy must be Never")
 	}
 
 	if err := r.checkActiveAllocations(ctx); err != nil {
@@ -260,10 +258,9 @@ func (r *PodReconciler) Reconcile(
 		request := pbs.JobRequest{
 			Name: "pn-" + strings.ReplaceAll(
 				string(pod.UID), "-", ""),
-			Queue:           "workq",
-			K8sCPU:          cpu,
-			SleepSeconds:    3600,
-			WalltimeSeconds: 3900,
+			Queue:             "workq",
+			K8sCPU:            cpu,
+			HoldUntilReleased: true,
 		}
 
 		id, err = r.Jobs.SubmitJob(ctx, request)

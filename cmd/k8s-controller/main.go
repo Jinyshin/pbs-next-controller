@@ -79,7 +79,8 @@ func main() {
 		Scheme: scheme,
 		Cache: cache.Options{
 			DefaultNamespaces: map[string]cache.Config{
-				controller.Namespace: {},
+				controller.Namespace:     {},
+				controller.UserNamespace: {},
 			},
 		},
 		Metrics: metricsserver.Options{

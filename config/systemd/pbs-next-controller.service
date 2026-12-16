@@ -1,0 +1,21 @@
+[Unit]
+Description=PBS NEXT Kubernetes Controller
+After=network-online.target k3s.service pbs.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/etc/pbs-next
+Environment=PATH=/opt/pbs/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+Environment=KUBECONFIG=/root/pbs-next-controller.kubeconfig
+Environment=PBS_TOKEN_FILE=/root/pbsworks.jwt
+Environment=PBS_BIN_DIR=/opt/pbs/bin
+Environment=PBS_VNODE_MAP_FILE=/etc/pbs-next/vnodes.json
+ExecStart=/usr/local/sbin/pbs-next-k8s-controller --resource-sync-interval=5s
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target
