@@ -55,13 +55,14 @@ func parseNode(name, worker string, raw json.RawMessage) (pbs.VNode, error) {
 	if err != nil {
 		return pbs.VNode{}, fmt.Errorf("resources_available.k8s_cpu: %w", err)
 	}
-	var assigned int
+	node := pbs.VNode{Name: name, Worker: worker, Mom: data.Mom, State: data.State, AvailableK8sCPU: total}
+	// Missing offline counts default to zero. The tracker skips offline vnodes.
 	if raw, exists := data.Assigned["k8s_cpu"]; exists {
-		assigned, err = quantity(raw)
+		node.AssignedK8sCPU, err = quantity(raw)
 		if err != nil {
 			return pbs.VNode{}, fmt.Errorf("resources_assigned.k8s_cpu: %w", err)
 		}
-	} else {
+	} else if !node.IsOffline() {
 		for _, state := range strings.Split(data.State, ",") {
 			switch strings.TrimSpace(state) {
 			case "free", "job-busy", "job-exclusive", "resv-exclusive", "sharing", "busy":
@@ -70,7 +71,7 @@ func parseNode(name, worker string, raw json.RawMessage) (pbs.VNode, error) {
 			}
 		}
 	}
-	return pbs.VNode{Name: name, Worker: worker, Mom: data.Mom, State: data.State, AvailableK8sCPU: total, AssignedK8sCPU: assigned}, nil
+	return node, nil
 }
 
 // PBS versions can encode custom resources as either JSON numbers or strings.

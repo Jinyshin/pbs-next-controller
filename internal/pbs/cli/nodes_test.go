@@ -98,3 +98,45 @@ func TestMapping(t *testing.T) {
 		})
 	}
 }
+
+func TestListNodesWithOfflineSibling(t *testing.T) {
+	for _, tc := range []struct {
+		state, assigned string
+		want            int
+		invalid         bool
+	}{
+		{"offline", "", 0, false},
+		{"offline", `"k8s_cpu":0`, 0, false},
+		{"down, offline", "", 0, false},
+		{"offline,job-busy", `"k8s_cpu":2`, 2, false},
+		{"offline", `"k8s_cpu":"invalid"`, 0, true},
+		{"not-offline", "", 0, true},
+	} {
+		t.Run(tc.state+tc.assigned, func(t *testing.T) {
+			f := nodes("8", "")
+			f.reply = strings.Replace(f.reply, `"master":{"state":"free"}`, fmt.Sprintf(`"k8s-worker01":{"Mom":"master","state":%q,"resources_available":{"k8s_cpu":8},"resources_assigned":{%s}}`, tc.state, tc.assigned), 1)
+			c := scripted(t, f)
+			c.workers["k8s-worker01"] = "worker01"
+			got, err := c.ListNodes(context.Background())
+			if tc.invalid {
+				if !errors.Is(err, pbs.ErrProtocol) {
+					t.Fatalf("expected protocol error, got %v", err)
+				}
+				return
+			}
+			if err != nil || len(got) != 2 || !got[0].IsOffline() || got[0].AssignedK8sCPU != tc.want || got[1].IsOffline() || got[1].Worker != "worker02" {
+				t.Fatalf("nodes=%+v err=%v", got, err)
+			}
+		})
+	}
+}
+
+func TestUpdateNodeRefusesOffline(t *testing.T) {
+	f := nodes("8", "")
+	f.reply = strings.ReplaceAll(f.reply, `"free"`, `"offline"`)
+	c := scripted(t, f) // Only pbsnodes is expected. A qmgr call fails the test.
+	_, err := c.UpdateNode(context.Background(), pbs.NodeUpdate{VNode: "k8s-worker02", K8sCPU: 4})
+	if !errors.Is(err, pbs.ErrVNodeOffline) {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}

@@ -34,6 +34,9 @@ func (c *Client) UpdateNode(ctx context.Context, change pbs.NodeUpdate) (pbs.VNo
 	if err != nil {
 		return empty, err
 	}
+	if before.IsOffline() {
+		return empty, fmt.Errorf("%w: %s", pbs.ErrVNodeOffline, change.VNode)
+	}
 	if change.K8sCPU < before.AssignedK8sCPU {
 		return empty, fmt.Errorf("requested total %d is below assigned k8s_cpu %d", change.K8sCPU, before.AssignedK8sCPU)
 	}
