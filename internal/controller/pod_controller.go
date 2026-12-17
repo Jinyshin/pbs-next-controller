@@ -364,6 +364,16 @@ func (r *PodReconciler) Reconcile(
 		return wait, nil
 	}
 
+	requestedMilli, err := r.projectedCPUMilli(ctx, node.Name, pod)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("list pods before gate release: %w", err)
+	}
+	allocatableMilli := node.Status.Allocatable.Cpu().MilliValue()
+	if requestedMilli > allocatableMilli {
+		logger.Info("Gate release deferred: insufficient CPU", "worker", node.Name, "requestedMilliCPU", requestedMilli, "allocatableMilliCPU", allocatableMilli)
+		return wait, nil
+	}
+
 	// 5. 배치 조건 추가 및 자신의 Gate만 제거
 	before := pod.DeepCopy()
 
