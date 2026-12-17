@@ -33,6 +33,7 @@ const (
 )
 
 type PodReconciler struct {
+	HA       *HAReadiness
 	SyncLock *sync.Mutex
 	client.Client
 	Reader     client.Reader
@@ -90,6 +91,23 @@ func (r *PodReconciler) Reconcile(
 
 	id := pbs.JobID(pod.Annotations[JobIDKey])
 	intent := pod.Annotations[IntentKey]
+
+	if r.HA != nil {
+		if _, err := r.HA.Check(ctx); err != nil {
+			logger.Info("PBS HA degraded; reconciliation paused", "reason", err.Error())
+
+			if intent == string(pod.UID) {
+				if err := r.recordAllocation(ctx, pod, "Uncertain",
+					map[string]interface{}{
+						"message": "PBS temporarily unavailable; allocation retained",
+					}); err != nil {
+					return ctrl.Result{}, err
+				}
+			}
+
+			return wait, nil
+		}
+	}
 
 	if id == "" && intent == string(pod.UID) {
 		recoveredID, err := r.recoverSubmission(ctx, pod)
@@ -160,7 +178,19 @@ func (r *PodReconciler) Reconcile(
 	// 이미 승인된 Pod는 재제출하지 않음
 	if !hasGate(pod) {
 		if err := r.checkActiveAllocation(ctx, pod); err != nil {
-			logger.Error(err, "ACTIVE ALLOCATION LOST")
+			if errors.Is(err, errAllocationLost) {
+				logger.Error(err, "ACTIVE ALLOCATION LOST")
+			} else {
+				logger.Info("PBS allocation verification pending", "reason", err.Error())
+				if id != "" && intent == string(pod.UID) {
+					if err := r.recordAllocation(ctx, pod, "Uncertain",
+						map[string]interface{}{
+							"message": "PBS allocation verification pending; Pod retained",
+						}); err != nil {
+						return ctrl.Result{}, err
+					}
+				}
+			}
 
 			if errors.Is(err, errAllocationLost) {
 				if err := r.recordAllocation(
@@ -265,6 +295,20 @@ func (r *PodReconciler) Reconcile(
 
 		id, err = r.Jobs.SubmitJob(ctx, request)
 		if err != nil {
+			if errors.Is(err, pbs.ErrActiveServerUnavailable) {
+				// GraphQL 요청을 전송하기 전에 실패한 경우만
+				// submit intent를 제거하고 다시 시도한다.
+				previous := pod.DeepCopy()
+				delete(pod.Annotations, IntentKey)
+
+				if patchErr := r.save(ctx, previous, pod); patchErr != nil {
+					return ctrl.Result{}, patchErr
+				}
+
+				logger.Info("Waiting for active PBS server")
+				return wait, nil
+			}
+
 			logger.Error(err, "PBS submit failed or uncertain")
 			return ctrl.Result{}, nil
 		}

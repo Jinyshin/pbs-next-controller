@@ -21,12 +21,17 @@ import (
 )
 
 type Client struct {
-	endpoint string
-	token    string
-	http     *http.Client
+	endpoint        string
+	resolveEndpoint func(context.Context) (string, error)
+	token           string
+	http            *http.Client
 }
 
 func NewClient(endpoint, token string, caPEM []byte, timeout time.Duration) (*Client, error) {
+	return newClient(endpoint, token, caPEM, timeout, "")
+}
+
+func newClient(endpoint, token string, caPEM []byte, timeout time.Duration, tlsServerName string) (*Client, error) {
 	u, err := url.Parse(endpoint)
 	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		return nil, errors.New("PBS GraphQL endpoint must be an HTTPS URL without credentials, query or fragment")
@@ -43,7 +48,12 @@ func NewClient(endpoint, token string, caPEM []byte, timeout time.Duration) (*Cl
 		return nil, errors.New("invalid PBS CA certificate")
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	transport.TLSClientConfig = &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12}
+	transport.TLSClientConfig = &tls.Config{
+		RootCAs:            roots,
+		MinVersion:         tls.VersionTLS12,
+		ServerName:         strings.TrimSpace(tlsServerName),
+		InsecureSkipVerify: false,
+	}
 	return &Client{endpoint: endpoint, token: token, http: &http.Client{
 		Transport: transport, Timeout: timeout,
 		// Never resend a mutation or forward PBS credentials to a redirect target.
@@ -65,7 +75,15 @@ func (c *Client) Execute(ctx context.Context, operationName, query string, varia
 	if err != nil {
 		return fmt.Errorf("%s encode request: %w", operationName, err)
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
+	endpoint := c.endpoint
+	if c.resolveEndpoint != nil {
+		endpoint, err = c.resolveEndpoint(ctx)
+		if err != nil {
+			return fmt.Errorf("%w: %w", pbs.ErrActiveServerUnavailable, err)
+		}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("%s build request: %w", operationName, err)
 	}
