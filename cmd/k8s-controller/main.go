@@ -23,6 +23,20 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 )
 
+type leaderOnlyRunnable struct {
+	manager.RunnableFunc
+}
+
+func (leaderOnlyRunnable) NeedLeaderElection() bool {
+	return true
+}
+
+func leaderOnly(fn manager.RunnableFunc) leaderOnlyRunnable {
+	return leaderOnlyRunnable{RunnableFunc: fn}
+}
+
+var _ manager.LeaderElectionRunnable = leaderOnlyRunnable{}
+
 func main() {
 	interval := flag.Duration(
 		"resource-sync-interval",
@@ -35,6 +49,10 @@ func main() {
 	}
 
 	var syncLock sync.Mutex
+
+	leaseDuration := 45 * time.Second
+	renewDeadline := 20 * time.Second
+	retryPeriod := 5 * time.Second
 
 	ctrl.SetLogger(zap.New(zap.UseDevMode(true)))
 
@@ -56,16 +74,6 @@ func main() {
 		log.Fatal(err)
 	}
 
-	jobs, err := graphql.NewClient(
-		cfg.Endpoint,
-		cfg.Token,
-		cfg.CA,
-		15*time.Second,
-	)
-	if err != nil {
-		log.Fatal(err)
-	}
-
 	// 기존 PBS CLI Client 재사용
 	binDir, mappingFile := config.LocalPaths()
 
@@ -74,9 +82,31 @@ func main() {
 		log.Fatal(err)
 	}
 
+	jobs, err := graphql.NewFailoverClient(
+		cfg.Endpoint,
+		cfg.SecondaryEndpoint,
+		cfg.Token,
+		cfg.CA,
+		15*time.Second,
+		local,
+		cfg.TLSServerName,
+	)
+
+	if err != nil {
+		log.Fatal(err)
+	}
+
 	// Kubernetes Controller Manager
 	mgr, err := ctrl.NewManager(kubeConfig, ctrl.Options{
-		Scheme: scheme,
+		Scheme:                        scheme,
+		LeaderElection:                true,
+		LeaderElectionID:              "pbs-next-controller-leader",
+		LeaderElectionNamespace:       controller.Namespace,
+		LeaderElectionResourceLock:    "leases",
+		LeaderElectionReleaseOnCancel: false,
+		LeaseDuration:                 &leaseDuration,
+		RenewDeadline:                 &renewDeadline,
+		RetryPeriod:                   &retryPeriod,
 		Cache: cache.Options{
 			DefaultNamespaces: map[string]cache.Config{
 				controller.Namespace:     {},
@@ -99,6 +129,10 @@ func main() {
 		Allocation: local,
 	}
 
+	if cfg.SecondaryEndpoint != "" {
+		reconciler.HA = controller.NewHAReadiness(local)
+	}
+
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		log.Fatal(err)
 	}
@@ -109,7 +143,7 @@ func main() {
 			log.Fatal(err)
 		}
 
-		err = mgr.Add(manager.RunnableFunc(
+		err = mgr.Add(leaderOnly(
 			func(ctx context.Context) error {
 				return controller.RunIdleResourceSync(
 					ctx,

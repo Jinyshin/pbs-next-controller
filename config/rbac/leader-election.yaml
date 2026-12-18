@@ -1,0 +1,27 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pbs-next-leader-election
+  namespace: pbs-next
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["pbs-next-controller-leader"]
+    verbs: ["get", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pbs-next-leader-election
+  namespace: pbs-next
+subjects:
+  - kind: ServiceAccount
+    name: pbs-next-controller
+    namespace: pbs-next
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pbs-next-leader-election

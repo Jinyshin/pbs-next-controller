@@ -35,7 +35,7 @@ func (r *PodReconciler) checkActiveAllocation(
 		return err
 	}
 
-	allocation, err := r.Allocation.GetAllocation(ctx, id)
+	allocation, err := r.readHAAllocation(ctx, pod, id, cpu, worker, false)
 
 	if errors.Is(err, pbs.ErrNotFound) {
 		return fmt.Errorf("%w: job %s", errAllocationLost, id)
