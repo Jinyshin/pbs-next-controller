@@ -33,6 +33,7 @@ type haObservation struct {
 }
 
 type HAReadiness struct {
+	backoff      pbsBackoff
 	probe        haProbe
 	mu           sync.Mutex
 	host         string
@@ -54,12 +55,23 @@ func (h *HAReadiness) Check(ctx context.Context) (string, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
+	if delay := h.backoff.remaining(h.now()); delay > 0 {
+		return "", fmt.Errorf(
+			"%w: reconnect backoff (%s remaining)",
+			errHAUncertain, delay.Round(time.Millisecond),
+		)
+	}
+
 	fail := func(err error) (string, error) {
+		delay := h.backoff.fail(h.now())
 		h.host = ""
 		h.since = time.Time{}
 		h.last = time.Time{}
 		clear(h.observations)
-		return "", fmt.Errorf("%w: %v", errHAUncertain, err)
+		return "", fmt.Errorf(
+			"%w: %v; retry after %s",
+			errHAUncertain, err, delay,
+		)
 	}
 
 	host, err := h.probe.ActiveServer(ctx)
@@ -99,6 +111,8 @@ func (h *HAReadiness) Check(ctx context.Context) (string, error) {
 	if host == "" || host != after {
 		return fail(errors.New("active server changed during inspection"))
 	}
+
+	h.backoff.reset()
 
 	now := h.now()
 

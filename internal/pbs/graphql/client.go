@@ -159,6 +159,13 @@ func (c *Client) Execute(ctx context.Context, operationName, query string, varia
 	if len(out.Data) == 0 || string(out.Data) == "null" {
 		return uncertain(fmt.Errorf("%s: %w: missing data", operationName, pbs.ErrProtocol))
 	}
+	if t07DropResponse(body, out.Data) {
+		return uncertain(fmt.Errorf(
+			"%s read response: %w",
+			operationName, io.ErrUnexpectedEOF,
+		))
+	}
+
 	if err := json.Unmarshal(out.Data, result); err != nil {
 		return uncertain(fmt.Errorf("%s decode GraphQL data: %w: %w", operationName, pbs.ErrProtocol, err))
 	}
