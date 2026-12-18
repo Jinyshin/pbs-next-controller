@@ -77,6 +77,16 @@ type VNode struct {
 	AssignedK8sCPU  int    `json:"assignedK8sCpu"`
 }
 
+// IsOffline also handles combined PBS states such as "offline,job-busy".
+func (v VNode) IsOffline() bool {
+	for state := range strings.SplitSeq(v.State, ",") {
+		if strings.TrimSpace(state) == "offline" {
+			return true
+		}
+	}
+	return false
+}
+
 type NodeUpdate struct {
 	VNode  string
 	K8sCPU int

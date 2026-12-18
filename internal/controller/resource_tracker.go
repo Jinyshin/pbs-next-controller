@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"pbs-next-controller/internal/pbs"
@@ -59,6 +60,10 @@ func TrackResources(
 		"PBS_TOTAL", "PBS_USED", "TARGET", "FREE")
 
 	for _, vnode := range vnodes {
+		if vnode.IsOffline() {
+			fmt.Printf("[SYNC] Skipping offline vnode %s\n", vnode.Name)
+			continue
+		}
 
 		node, err := kube.CoreV1().Nodes().
 			Get(ctx, vnode.Worker, metav1.GetOptions{})
@@ -165,6 +170,10 @@ func TrackResources(
 	if apply {
 		for _, change := range changes {
 			result, err := admin.UpdateNode(ctx, change)
+			if errors.Is(err, pbs.ErrVNodeOffline) {
+				fmt.Printf("[SYNC] Skipping newly offline vnode %s\n", change.VNode)
+				continue
+			}
 			if err != nil {
 				return err
 			}
