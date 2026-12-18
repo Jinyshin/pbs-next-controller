@@ -77,7 +77,12 @@ func (r *PodReconciler) releaseAllocation(
 	}
 
 	// PBS Job 상태를 먼저 조회
-	allocation, err := r.Allocation.GetAllocation(ctx, id)
+	allocation, err := r.readHAAllocation(ctx, pod, id, 0, "", true)
+
+	if errors.Is(err, errHAUncertain) {
+		logger.Info("PBS release confirmation pending", "reason", err.Error())
+		return wait, nil
+	}
 
 	finished := errors.Is(err, pbs.ErrNotFound)
 

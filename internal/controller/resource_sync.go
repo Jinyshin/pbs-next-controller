@@ -20,15 +20,14 @@ func RunIdleResourceSync(
 	interval time.Duration,
 ) error {
 
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	var backoff pbsBackoff
 
-	syncOnce := func() {
+	syncOnce := func() bool {
 		lock.Lock()
 		defer lock.Unlock()
 
 		if ctx.Err() != nil {
-			return
+			return true
 		}
 
 		cycleCtx, cancel := context.WithTimeout(
@@ -38,12 +37,12 @@ func RunIdleResourceSync(
 		activeJobs, err := jobs.ListJobs(cycleCtx)
 		if err != nil {
 			log.Printf("[RESOURCE-SYNC] Job query failed: %v", err)
-			return
+			return false
 		}
 
 		if len(activeJobs) != 0 {
 			log.Println("[RESOURCE-SYNC] Skipped: active PBS jobs")
-			return
+			return true
 		}
 
 		err = TrackResources(
@@ -55,22 +54,42 @@ func RunIdleResourceSync(
 		)
 
 		if err != nil {
-			log.Printf(
-				"[RESOURCE-SYNC] Skipped or failed: %v", err)
+			log.Printf("[RESOURCE-SYNC] Skipped or failed: %v", err)
+			return false
 		}
+
+		return true
 	}
 
 	log.Printf("Resource Sync Started: interval=%s", interval)
 
-	syncOnce()
-
 	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+
+		delay := interval
+
+		if syncOnce() {
+			backoff.reset()
+		} else {
+			retry := backoff.fail(time.Now())
+
+			if retry > delay {
+				delay = retry
+			}
+
+			log.Printf("[RESOURCE-SYNC] Retry after %s", delay)
+		}
+
+		timer := time.NewTimer(delay)
+
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return nil
 
-		case <-ticker.C:
-			syncOnce()
+		case <-timer.C:
 		}
 	}
 }

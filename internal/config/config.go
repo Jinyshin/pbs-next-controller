@@ -9,9 +9,12 @@ import (
 )
 
 type GraphQL struct {
-	Endpoint string
-	Token    string
-	CA       []byte
+	Endpoint          string
+	SecondaryEndpoint string
+	TLSServerName     string
+
+	Token string
+	CA    []byte
 }
 
 func setting(key, fallback string) string {
@@ -39,8 +42,10 @@ func LoadGraphQL() (GraphQL, error) {
 		return GraphQL{}, fmt.Errorf("read PBS_CA_FILE: %w", err)
 	}
 	return GraphQL{
-		Endpoint: setting("PBS_GRAPHQL_URL", "https://pbs-next-master:8080/graphql"),
-		Token:    token, CA: ca,
+		Endpoint:          setting("PBS_GRAPHQL_URL", "https://pbs-next-master:8080/graphql"),
+		SecondaryEndpoint: os.Getenv("PBS_GRAPHQL_SECONDARY_URL"),
+		TLSServerName:     os.Getenv("PBS_GRAPHQL_TLS_SERVER_NAME"),
+		Token:             token, CA: ca,
 	}, nil
 }
 
