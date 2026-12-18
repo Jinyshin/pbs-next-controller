@@ -1,0 +1,18 @@
+#!/bin/bash
+#PBS -N jiny-t05-demo
+#PBS -l walltime=00:31:00
+hostname
+echo "PBS_PID=$$"
+cat /proc/$$/cgroup
+grep -E 'Cpus_allowed_list|Mems_allowed_list' /proc/$$/status
+trigger="$HOME/t05-load-${PBS_JOBID:?}"
+SECONDS=0
+while (( SECONDS < 1800 )); do
+    if [[ -f $trigger ]] && rm -- "$trigger"; then
+        for i in {1..8}; do
+            timeout 30 yes >/dev/null &
+        done
+        wait
+    fi
+    sleep 1
+done
