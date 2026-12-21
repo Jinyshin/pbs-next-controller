@@ -31,6 +31,9 @@ func (c *Client) SubmitJob(ctx context.Context, req pbs.JobRequest) (pbs.JobID, 
 	return job.ID, nil
 }
 
+// PBS GraphQL uses 5 for VScatter to keep the Pod's chunk on one vnode.
+const jobPlacementVScatter = 5
+
 func buildSubmitInput(req pbs.JobRequest) map[string]any {
 	sleepArg := strconv.Itoa(req.SleepSeconds)
 	if req.HoldUntilReleased {
@@ -43,9 +46,8 @@ func buildSubmitInput(req pbs.JobRequest) map[string]any {
 		"remoteCommand": "/bin/sleep",
 		"commandArgs":   []string{sleepArg},
 		"resourcesRequested": map[string]any{
-			"taskCount":                 map[string]int{"min": 1, "max": 1},
-			"jobPlacement":              2,
-			"jobPlacementRescGroupName": "vnode",
+			"taskCount":    map[string]int{"min": 1, "max": 1},
+			"jobPlacement": jobPlacementVScatter,
 			"tasksResources": []map[string]any{{
 				"index": "0",
 				"slots": 1,
