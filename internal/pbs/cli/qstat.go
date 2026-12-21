@@ -28,7 +28,10 @@ func (c *Client) GetAllocation(ctx context.Context, id pbs.JobID) (pbs.Allocatio
 			Rerunnable json.RawMessage `json:"Rerunable"`
 			Executable string          `json:"executable"`
 			Arguments  string          `json:"argument_list"`
-			ExecVNode  string          `json:"exec_vnode"`
+			Resources  struct {
+				Select string `json:"select"`
+			} `json:"Resource_List"`
+			ExecVNode string `json:"exec_vnode"`
 		}
 	}
 	if err := json.Unmarshal(out, &response); err != nil {
@@ -41,6 +44,7 @@ func (c *Client) GetAllocation(ctx context.Context, id pbs.JobID) (pbs.Allocatio
 	result.JobID = id
 	result.PBSState = job.State
 	result.Name = job.Name
+	result.WorkloadType = explicitWorkload(job.Resources.Select)
 	result.Owner, _, _ = strings.Cut(job.Owner, "@")
 	result.RunCount, _ = quantity(job.RunCount)
 	result.Rerunnable = string(job.Rerunnable) == "true" || strings.EqualFold(string(job.Rerunnable), `"True"`)
@@ -84,4 +88,26 @@ func (c *Client) RerunJob(ctx context.Context, id pbs.JobID) error {
 	}
 	_, err := c.command(ctx, "qrerun", string(id))
 	return err
+}
+
+// Controller submissions always request one explicit chunk. Queue defaults
+// in schedselect do not prove this was a Controller submission.
+func explicitWorkload(selectSpec string) string {
+	if strings.Contains(selectSpec, "+") {
+		return ""
+	}
+	fields := strings.Split(selectSpec, ":")
+	if fields[0] != "1" {
+		return ""
+	}
+	var kind string
+	for _, field := range fields[1:] {
+		if v, ok := strings.CutPrefix(field, "workload_type="); ok {
+			if kind != "" || v == "" {
+				return ""
+			}
+			kind = v
+		}
+	}
+	return kind
 }
