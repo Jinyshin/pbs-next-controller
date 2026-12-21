@@ -33,9 +33,13 @@ const (
 )
 
 type PodReconciler struct {
+	retryClock    func() time.Time
 	HA            *HAReadiness
 	SyncLock      *sync.Mutex
 	SyncResources func(context.Context) error
+	SyncWorker    func(context.Context, string) error
+	Rerun         rerunClient
+	RerunOwner    string
 	client.Client
 	Reader     client.Reader
 	Jobs       pbs.JobClient
@@ -93,9 +97,27 @@ func (r *PodReconciler) Reconcile(
 	id := pbs.JobID(pod.Annotations[JobIDKey])
 	intent := pod.Annotations[IntentKey]
 
+	// A pending rerun must not delay deletion, finalization or an unrelated submission.
+	var retry retryState
+	if id != "" && hasGate(pod) && !terminal(pod) && pod.DeletionTimestamp == nil && intent == string(pod.UID) {
+		var err error
+		retry, err = readRetry(pod, id)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
+		if retry.inFlight() {
+			if left := retry.NextPoll.Sub(r.retryNow()); left > 0 {
+				return ctrl.Result{RequeueAfter: left}, nil
+			}
+		}
+	}
+
 	if r.HA != nil {
 		if _, err := r.HA.Check(ctx); err != nil {
 			logger.Info("PBS HA degraded; reconciliation paused", "reason", err.Error())
+			if retry.inFlight() {
+				return r.waitForRerun(ctx, pod, retry, "PBS HA unavailable", false)
+			}
 
 			if intent == string(pod.UID) {
 				if err := r.recordAllocation(ctx, pod, "Uncertain",
@@ -253,14 +275,12 @@ func (r *PodReconciler) Reconcile(
 		return ctrl.Result{}, fmt.Errorf("restartPolicy must be Never")
 	}
 
-	if err := r.checkActiveAllocations(ctx); err != nil {
-		logger.Error(err, "PBS admission blocked")
-		return wait, nil
-	}
-
 	// 2. 실제 PBS Job 제출
 	if id == "" {
-
+		if err := r.checkActiveAllocations(ctx, ""); err != nil {
+			logger.Error(err, "PBS admission blocked")
+			return wait, nil
+		}
 		// 이전 제출 결과가 불확실하면 자동 재제출 금지
 		if intent != "" {
 			logger.Info("Submission requires verification")
@@ -366,6 +386,31 @@ func (r *PodReconciler) Reconcile(
 
 	// 3. PBS Scheduler의 할당 결과 확인
 	allocation, err := r.Allocation.GetAllocation(ctx, id)
+	if retry.inFlight() {
+		if err != nil {
+			return r.waitForRerun(ctx, pod, retry, "PBS job lookup failed", false)
+		}
+		if allocation.JobID != id {
+			return r.waitForRerun(ctx, pod, retry, "PBS job ID mismatch", true)
+		}
+		switch allocation.PBSState {
+		case "Q":
+			if !retry.Queued || !retry.NextPoll.IsZero() {
+				if err := r.resolveRerun(ctx, pod, &retry, allocation); err != nil {
+					return ctrl.Result{}, err
+				}
+			}
+			return wait, nil
+		case "H", "F":
+			return r.waitForRerun(ctx, pod, retry, "unexpected PBS state "+allocation.PBSState, true)
+		}
+		if allocation.RunCount <= retry.Sent || allocation.K8sCPU != cpu || allocation.Worker == "" || !r.matchesPlaceholder(pod, allocation) {
+			return r.waitForRerun(ctx, pod, retry, "new PBS execution not confirmed", false)
+		}
+		if err := r.resolveRerun(ctx, pod, &retry, allocation); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -381,6 +426,21 @@ func (r *PodReconciler) Reconcile(
 		allocation.Worker == "" {
 		return ctrl.Result{}, fmt.Errorf(
 			"invalid or inactive PBS allocation for %s", id)
+	}
+
+	// An old R response after qrerun must never open the Gate.
+	if retry.Run > allocation.RunCount {
+		logger.Info("Waiting for current PBS run_count", "jobID", id)
+		return wait, nil
+	}
+	if retry.Sent > 0 {
+		if allocation.RunCount <= retry.Sent {
+			logger.Info("Waiting for confirmed new PBS execution", "jobID", id, "previousRun", retry.Sent)
+			return wait, nil
+		}
+		if !r.matchesPlaceholder(pod, allocation) {
+			return wait, fmt.Errorf("unexpected placeholder after rerun: %s", id)
+		}
 	}
 
 	// 4. 실제 Kubernetes Node 확인
@@ -411,11 +471,6 @@ func (r *PodReconciler) Reconcile(
 		return ctrl.Result{}, fmt.Errorf("node hostname mismatch")
 	}
 
-	if err := r.checkActiveAllocations(ctx); err != nil {
-		logger.Error(err, "Gate release blocked")
-		return wait, nil
-	}
-
 	requestedMilli, err := r.projectedCPUMilli(ctx, node.Name, pod)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("list pods before gate release: %w", err)
@@ -423,6 +478,32 @@ func (r *PodReconciler) Reconcile(
 	allocatableMilli := node.Status.Allocatable.Cpu().MilliValue()
 	if requestedMilli > allocatableMilli {
 		logger.Info("Gate release deferred: insufficient CPU", "worker", node.Name, "requestedMilliCPU", requestedMilli, "allocatableMilliCPU", allocatableMilli)
+		if r.Rerun != nil && r.SyncWorker != nil {
+			if err := r.checkActiveAllocations(ctx, node.Name); err != nil {
+				logger.Error(err, "Reservation recovery blocked", "worker", node.Name)
+				return wait, nil
+			}
+			return wait, r.handleCPUConflict(ctx, pod, node, allocation, retry)
+		}
+		return wait, nil
+	}
+
+	if err := r.checkActiveAllocations(ctx, ""); err != nil {
+		logger.Error(err, "Gate release blocked")
+		return wait, nil
+	}
+
+	if retry.Sent > 0 {
+		if err := r.verifyRetryJob(ctx, pod, allocation); err != nil {
+			return wait, err
+		}
+	}
+	// Allocation checks can take several PBS calls. Refresh CPU requests before opening the Gate.
+	requestedMilli, err = r.projectedCPUMilli(ctx, node.Name, pod)
+	if err != nil {
+		return ctrl.Result{}, fmt.Errorf("refresh pods before gate release: %w", err)
+	}
+	if requestedMilli > allocatableMilli {
 		return wait, nil
 	}
 
@@ -465,6 +546,7 @@ func (r *PodReconciler) Reconcile(
 
 	pod.Spec.SchedulingGates = gates
 	pod.Annotations[WorkerKey] = allocation.Worker
+	delete(pod.Annotations, retryKey)
 
 	if err := r.save(ctx, before, pod); err != nil {
 		return ctrl.Result{}, err

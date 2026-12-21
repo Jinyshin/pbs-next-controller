@@ -42,6 +42,7 @@ func main() {
 		"resource-sync-interval",
 		0,
 		"Resource sync interval; 0 disables periodic and pre-submit sync")
+	owner := flag.String("rerun-owner", "pbsworks", "Only requeue placeholders owned by this PBS user; empty disables automatic rerun")
 	flag.Parse()
 
 	if *interval < 0 {
@@ -145,6 +146,11 @@ func main() {
 
 		resources := controller.ResourceSync{Kube: kube, Admin: local, Reader: local, HA: reconciler.HA}
 		reconciler.SyncResources = resources.Sync
+		if *owner != "" {
+			reconciler.SyncWorker = resources.SyncWorker
+			reconciler.Rerun = local
+			reconciler.RerunOwner = *owner
+		}
 		err = mgr.Add(leaderOnly(
 			func(ctx context.Context) error {
 				return resources.Run(ctx, &syncLock, *interval)

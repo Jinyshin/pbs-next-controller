@@ -274,3 +274,34 @@ func TestSyncWorkerScope(t *testing.T) {
 		})
 	}
 }
+
+func TestRerunWorker02AfterWorker01WriteFailure(t *testing.T) {
+	x := newRerunFixture(t)
+	x.f.job.Worker = "worker02"
+	x.f.job.VNode = "k8s-worker02"
+	agent := syncPod("two", "worker02", "250m")
+	agent.UID = "two"
+	if err := x.r.Create(t.Context(), agent); err != nil {
+		t.Fatal(err)
+	}
+	a := &failingSyncAdmin{}
+	a.nodes = []pbs.VNode{
+		{Name: "k8s-worker01", Worker: "worker01", State: "free", AvailableK8sCPU: 8},
+		{Name: "k8s-worker02", Worker: "worker02", State: "free", AvailableK8sCPU: 8, AssignedK8sCPU: 8},
+	}
+	s := ResourceSync{Kube: fake.NewSimpleClientset(syncNode("worker01"), syncNode("worker02"), syncPod("one", "worker01", "250m"), agent), Admin: a}
+	x.r.SyncResources = s.Sync
+	x.r.SyncWorker = s.SyncWorker
+	if !errors.Is(s.Sync(t.Context()), pbs.ErrPermission) {
+		t.Fatal("expected worker01 to block global sync")
+	}
+	a.writes = nil
+	x.tick(0, true)
+	if len(a.writes) != 1 || a.writes[0].VNode != "k8s-worker02" || a.writes[0].K8sCPU != 7 {
+		t.Fatal(a.writes)
+	}
+	a.nodes[1].AvailableK8sCPU = 7
+	x.expire()
+	x.tick(1, true)
+	x.tick(1, true)
+}
