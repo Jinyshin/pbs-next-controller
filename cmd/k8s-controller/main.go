@@ -41,7 +41,7 @@ func main() {
 	interval := flag.Duration(
 		"resource-sync-interval",
 		0,
-		"Idle resource sync interval; 0 disables it")
+		"Resource sync interval; 0 disables periodic and pre-submit sync")
 	flag.Parse()
 
 	if *interval < 0 {
@@ -143,17 +143,11 @@ func main() {
 			log.Fatal(err)
 		}
 
+		resources := controller.ResourceSync{Kube: kube, Admin: local, Reader: local, HA: reconciler.HA}
+		reconciler.SyncResources = resources.Sync
 		err = mgr.Add(leaderOnly(
 			func(ctx context.Context) error {
-				return controller.RunIdleResourceSync(
-					ctx,
-					kube,
-					jobs,
-					local,
-					local,
-					&syncLock,
-					*interval,
-				)
+				return resources.Run(ctx, &syncLock, *interval)
 			},
 		))
 

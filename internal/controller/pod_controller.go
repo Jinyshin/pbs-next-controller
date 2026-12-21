@@ -33,8 +33,9 @@ const (
 )
 
 type PodReconciler struct {
-	HA       *HAReadiness
-	SyncLock *sync.Mutex
+	HA            *HAReadiness
+	SyncLock      *sync.Mutex
+	SyncResources func(context.Context) error
 	client.Client
 	Reader     client.Reader
 	Jobs       pbs.JobClient
@@ -266,6 +267,13 @@ func (r *PodReconciler) Reconcile(
 			return ctrl.Result{}, nil
 		}
 
+		// Sync before recording submission intent. Capacity shortages belong in the PBS queue.
+		if r.SyncResources != nil {
+			if err := r.SyncResources(ctx); err != nil {
+				logger.Error(err, "Resource sync failed; submission deferred")
+				return wait, nil
+			}
+		}
 		before := pod.DeepCopy()
 
 		if pod.Annotations == nil {

@@ -37,7 +37,10 @@ func (c *Client) UpdateNode(ctx context.Context, change pbs.NodeUpdate) (pbs.VNo
 	if before.IsOffline() {
 		return empty, fmt.Errorf("%w: %s", pbs.ErrVNodeOffline, change.VNode)
 	}
-	if change.K8sCPU < before.AssignedK8sCPU {
+	if change.Expected != nil && *change.Expected != before {
+		return empty, fmt.Errorf("%w: vnode %s changed before update", pbs.ErrUncertain, change.VNode)
+	}
+	if change.K8sCPU < before.AssignedK8sCPU && change.Expected == nil {
 		return empty, fmt.Errorf("requested total %d is below assigned k8s_cpu %d", change.K8sCPU, before.AssignedK8sCPU)
 	}
 	if before.AvailableK8sCPU == change.K8sCPU {
@@ -56,6 +59,9 @@ func (c *Client) UpdateNode(ctx context.Context, change pbs.NodeUpdate) (pbs.VNo
 	}
 	if writeErr != nil || after.AvailableK8sCPU != change.K8sCPU {
 		return empty, errors.Join(pbs.ErrUncertain, writeErr, fmt.Errorf("vnode %s after qmgr: requested total %d, observed total %d, assigned %d", change.VNode, change.K8sCPU, after.AvailableK8sCPU, after.AssignedK8sCPU))
+	}
+	if change.Expected != nil && (after.IsOffline() || after.AssignedK8sCPU != before.AssignedK8sCPU) {
+		return empty, fmt.Errorf("%w: vnode %s changed during update", pbs.ErrUncertain, change.VNode)
 	}
 	return after, nil
 }

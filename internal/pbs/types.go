@@ -88,6 +88,8 @@ func (v VNode) IsOffline() bool {
 }
 
 type NodeUpdate struct {
-	VNode  string
-	K8sCPU int
+	// Only live resource sync may reduce capacity below assigned against a verified snapshot.
+	Expected *VNode `json:"-"`
+	VNode    string
+	K8sCPU   int
 }

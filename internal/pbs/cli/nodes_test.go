@@ -140,3 +140,30 @@ func TestUpdateNodeRefusesOffline(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
+
+func TestLiveSyncUpdate(t *testing.T) {
+	snapshot := pbs.VNode{Name: "k8s-worker02", Worker: "worker02", Mom: "master", State: "free", AvailableK8sCPU: 8, AssignedK8sCPU: 8}
+	before := nodes("8", `"k8s_cpu":8`)
+	write := call{"qmgr", []string{"-c", "set node k8s-worker02 resources_available.k8s_cpu=7"}, "", nil}
+	for _, tc := range []struct {
+		name      string
+		calls     []call
+		uncertain bool
+	}{
+		{"below assigned", []call{before, write, nodes("7", `"k8s_cpu":8`)}, false},
+		{"changed before write", []call{nodes("8", `"k8s_cpu":6`)}, true},
+		{"changed during write", []call{before, write, nodes("7", `"k8s_cpu":6`)}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := scripted(t, tc.calls...)
+			got, err := c.UpdateNode(t.Context(), pbs.NodeUpdate{VNode: snapshot.Name, K8sCPU: 7, Expected: &snapshot})
+			if tc.uncertain {
+				if !errors.Is(err, pbs.ErrUncertain) {
+					t.Fatalf("expected uncertainty, got %v", err)
+				}
+			} else if err != nil || got.AvailableK8sCPU != 7 || got.AssignedK8sCPU != 8 {
+				t.Fatalf("%v %v", got, err)
+			}
+		})
+	}
+}
