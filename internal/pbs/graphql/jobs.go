@@ -59,6 +59,9 @@ func buildSubmitInput(req pbs.JobRequest) map[string]any {
 		},
 	}
 
+	if req.HoldUntilReleased {
+		input["rerunnable"] = true
+	}
 	if req.WalltimeSeconds > 0 {
 		resources := input["resourcesRequested"].(map[string]any)
 		resources["jobResources"] = map[string]any{

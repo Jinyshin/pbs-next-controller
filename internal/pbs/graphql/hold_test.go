@@ -20,6 +20,9 @@ func TestHoldUntilReleased(t *testing.T) {
 
 	input := buildSubmitInput(req)
 
+	if input["rerunnable"] != true {
+		t.Fatal("placeholder must support qrerun")
+	}
 	args := input["commandArgs"].([]string)
 
 	if len(args) != 1 || args[0] != "infinity" {

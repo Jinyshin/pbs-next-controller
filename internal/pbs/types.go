@@ -58,14 +58,19 @@ const (
 )
 
 type AllocationResult struct {
-	JobID        JobID  `json:"jobId"`
-	PBSState     string `json:"pbsState"`
-	Status       string `json:"status"`
-	VNode        string `json:"vnode,omitempty"`
-	Worker       string `json:"worker,omitempty"`
-	NCPUs        int    `json:"ncpus,omitempty"`
-	K8sCPU       int    `json:"k8sCpu,omitempty"`
-	RawExecVNode string `json:"rawExecVNode,omitempty"`
+	RunCount      int    `json:"runCount,omitempty"`
+	Rerunnable    bool   `json:"rerunnable,omitempty"`
+	Name          string `json:"-"`
+	Owner         string `json:"-"`
+	SleepInfinity bool   `json:"-"`
+	JobID         JobID  `json:"jobId"`
+	PBSState      string `json:"pbsState"`
+	Status        string `json:"status"`
+	VNode         string `json:"vnode,omitempty"`
+	Worker        string `json:"worker,omitempty"`
+	NCPUs         int    `json:"ncpus,omitempty"`
+	K8sCPU        int    `json:"k8sCpu,omitempty"`
+	RawExecVNode  string `json:"rawExecVNode,omitempty"`
 }
 
 type VNode struct {

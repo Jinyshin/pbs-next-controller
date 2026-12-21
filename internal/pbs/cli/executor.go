@@ -49,9 +49,14 @@ func runCommand(ctx context.Context, path string, args ...string) ([]byte, error
 	cmd.WaitDelay = time.Second
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
-	out, err := cmd.Output()
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	if err := cmd.Start(); err != nil {
+		return nil, errors.Join(pbs.ErrNotStarted, err)
+	}
+	err := cmd.Wait()
 	if err == nil {
-		return out, nil
+		return stdout.Bytes(), nil
 	}
 	tool := filepath.Base(path)
 	if ctx.Err() != nil {
