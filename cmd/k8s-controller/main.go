@@ -4,6 +4,8 @@ import (
 	"context"
 	"flag"
 	"log"
+	"os"
+	"strconv"
 	"sync"
 	"time"
 
@@ -42,8 +44,19 @@ func main() {
 		"resource-sync-interval",
 		0,
 		"Resource sync interval; 0 disables periodic and pre-submit sync")
-	owner := flag.String("rerun-owner", "pbsworks", "Only requeue placeholders owned by this PBS user; empty disables automatic rerun")
+	owner := flag.String("placeholder-owner", "pbsworks", "Expected PBS placeholder owner for workload validation and automatic rerun. An empty value disables automatic rerun and is invalid when PBS_WORKLOAD_TYPE_ENABLED is true.")
 	flag.Parse()
+	var workloadEnabled bool
+	if raw, ok := os.LookupEnv("PBS_WORKLOAD_TYPE_ENABLED"); ok {
+		enabled, err := strconv.ParseBool(raw)
+		if err != nil {
+			log.Fatal("invalid PBS_WORKLOAD_TYPE_ENABLED")
+		}
+		workloadEnabled = enabled
+	}
+	if workloadEnabled && *owner == "" {
+		log.Fatal("workload validation requires a PBS placeholder owner")
+	}
 
 	if *interval < 0 {
 		log.Fatal("resource-sync-interval cannot be negative")
@@ -123,11 +136,13 @@ func main() {
 	}
 
 	reconciler := &controller.PodReconciler{
-		SyncLock:   &syncLock,
-		Client:     mgr.GetClient(),
-		Reader:     mgr.GetAPIReader(),
-		Jobs:       jobs,
-		Allocation: local,
+		WorkloadTypeEnabled: workloadEnabled,
+		PlaceholderOwner:    *owner,
+		SyncLock:            &syncLock,
+		Client:              mgr.GetClient(),
+		Reader:              mgr.GetAPIReader(),
+		Jobs:                jobs,
+		Allocation:          local,
 	}
 
 	if cfg.SecondaryEndpoint != "" {
@@ -149,7 +164,6 @@ func main() {
 		if *owner != "" {
 			reconciler.SyncWorker = resources.SyncWorker
 			reconciler.Rerun = local
-			reconciler.RerunOwner = *owner
 		}
 		err = mgr.Add(leaderOnly(
 			func(ctx context.Context) error {

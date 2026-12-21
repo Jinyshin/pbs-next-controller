@@ -17,7 +17,10 @@ func (id JobID) Validate() error {
 	return nil
 }
 
+const WorkloadK8s = "k8s"
+
 type JobRequest struct {
+	WorkloadType                          string
 	Name, Queue                           string
 	K8sCPU, SleepSeconds, WalltimeSeconds int
 	HoldUntilReleased                     bool
@@ -26,6 +29,9 @@ type JobRequest struct {
 func (r JobRequest) Validate() error {
 	if strings.TrimSpace(r.Name) == "" || strings.TrimSpace(r.Queue) == "" {
 		return errors.New("job name and queue are required")
+	}
+	if r.WorkloadType != "" && r.WorkloadType != WorkloadK8s {
+		return errors.New("invalid placeholder workload type")
 	}
 	if r.K8sCPU <= 0 {
 		return errors.New("k8s-cpu must be positive")
@@ -58,6 +64,7 @@ const (
 )
 
 type AllocationResult struct {
+	WorkloadType  string `json:"workloadType,omitempty"`
 	RunCount      int    `json:"runCount,omitempty"`
 	Rerunnable    bool   `json:"rerunnable,omitempty"`
 	Name          string `json:"-"`

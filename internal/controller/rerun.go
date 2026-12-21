@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
+
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -64,11 +64,10 @@ func (r *PodReconciler) saveRetry(ctx context.Context, p *corev1.Pod, state retr
 }
 
 func (r *PodReconciler) matchesPlaceholder(p *corev1.Pod, a pbs.AllocationResult) bool {
-	return p.UID != "" && p.Annotations[IntentKey] == string(p.UID) && p.Annotations[JobIDKey] == string(a.JobID) &&
+	return r.matchesIdentity(p, a) && p.Annotations[JobIDKey] == string(a.JobID) &&
 		controllerutil.ContainsFinalizer(p, Finalizer) && p.Labels[Managed] == "true" &&
 		hasGate(p) && p.Spec.NodeName == "" && p.DeletionTimestamp == nil && !terminal(p) &&
-		a.JobID.Validate() == nil && a.PBSState == "R" && a.Status == "allocated" && a.NCPUs == 1 && a.SleepInfinity &&
-		a.Owner != "" && a.Owner == r.RerunOwner && a.Name == "pn-"+strings.ReplaceAll(string(p.UID), "-", "")
+		a.PBSState == "R" && a.Status == "allocated"
 }
 
 // Do not reclaim a second reservation on this worker while the first is unresolved.

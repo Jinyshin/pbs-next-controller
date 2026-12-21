@@ -19,7 +19,7 @@ spec:
     - expression: >-
         request.operation != 'CREATE' ||
         !has(object.spec.nodeName) ||
-        !(object.spec.nodeName in ['worker01', 'worker02'])
+        !(object.spec.nodeName in ['worker01', 'worker02', 'worker03'])
       message: "Direct assignment to PBS workers is forbidden"
 
     - expression: >-

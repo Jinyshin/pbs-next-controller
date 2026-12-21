@@ -45,6 +45,9 @@ func (r *PodReconciler) checkActiveAllocation(
 		return fmt.Errorf("cannot verify PBS job %s: %w", id, err)
 	}
 
+	if allocation.Status == "allocated" && !r.validWorkload(pod, allocation) {
+		return fmt.Errorf("cannot confirm active placeholder identity for %s", id)
+	}
 	if allocation.Status != "allocated" ||
 		allocation.JobID != id ||
 		allocation.K8sCPU != cpu ||

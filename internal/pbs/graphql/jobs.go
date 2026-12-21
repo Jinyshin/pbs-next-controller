@@ -40,6 +40,10 @@ func buildSubmitInput(req pbs.JobRequest) map[string]any {
 		sleepArg = "infinity"
 	}
 
+	custom := []map[string]string{{"name": "k8s_cpu", "value": strconv.Itoa(req.K8sCPU)}}
+	if req.WorkloadType != "" {
+		custom = append(custom, map[string]string{"name": "workload_type", "value": req.WorkloadType})
+	}
 	input := map[string]any{
 		"name":          req.Name,
 		"queue":         map[string]string{"name": req.Queue},
@@ -49,12 +53,9 @@ func buildSubmitInput(req pbs.JobRequest) map[string]any {
 			"taskCount":    map[string]int{"min": 1, "max": 1},
 			"jobPlacement": jobPlacementVScatter,
 			"tasksResources": []map[string]any{{
-				"index": "0",
-				"slots": 1,
-				"customResources": []map[string]string{{
-					"name":  "k8s_cpu",
-					"value": strconv.Itoa(req.K8sCPU),
-				}},
+				"index":           "0",
+				"slots":           1,
+				"customResources": custom,
 			}},
 		},
 	}
