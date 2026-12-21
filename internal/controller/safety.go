@@ -101,8 +101,9 @@ func (r *PodReconciler) checkActiveAllocation(
 	return nil
 }
 
+// An empty worker requires cluster-wide verification for submission and Gate release.
 func (r *PodReconciler) checkActiveAllocations(
-	ctx context.Context,
+	ctx context.Context, worker string,
 ) error {
 
 	pods := &corev1.PodList{}
@@ -122,6 +123,13 @@ func (r *PodReconciler) checkActiveAllocations(
 	for _, pod := range pods.Items {
 		if pod.Labels[Managed] != "true" &&
 			!controllerutil.ContainsFinalizer(&pod, Finalizer) {
+			continue
+		}
+
+		// Skip only allocations clearly attributed to a different worker.
+		// Missing or conflicting placement metadata still requires verification.
+		if assigned := pod.Annotations[WorkerKey]; worker != "" && assigned != "" &&
+			assigned != worker && (pod.Spec.NodeName == "" || pod.Spec.NodeName == assigned) {
 			continue
 		}
 

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"sync"
 	"time"
@@ -10,12 +11,34 @@ import (
 	"pbs-next-controller/internal/pbs"
 )
 
-func RunIdleResourceSync(
+// ResourceSync runs under the leader's shared reconcile lock.
+type ResourceSync struct {
+	Kube   kubernetes.Interface
+	Admin  pbs.NodeAdmin
+	Reader pbs.AllocationReader
+	HA     *HAReadiness
+}
+
+func (s ResourceSync) Sync(ctx context.Context) error {
+	return s.syncLive(ctx, "")
+}
+
+// SyncWorker limits recovery writes to a single managed worker.
+func (s ResourceSync) SyncWorker(ctx context.Context, worker string) error {
+	if worker == "" {
+		return fmt.Errorf("missing recovery worker")
+	}
+	return s.syncLive(ctx, worker)
+}
+
+func (s ResourceSync) syncLive(ctx context.Context, worker string) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	return s.track(ctx, applyLive, worker)
+}
+
+func (s ResourceSync) Run(
 	ctx context.Context,
-	kube kubernetes.Interface,
-	jobs pbs.JobClient,
-	admin pbs.NodeAdmin,
-	reader pbs.AllocationReader,
 	lock *sync.Mutex,
 	interval time.Duration,
 ) error {
@@ -30,29 +53,7 @@ func RunIdleResourceSync(
 			return true
 		}
 
-		cycleCtx, cancel := context.WithTimeout(
-			ctx, 30*time.Second)
-		defer cancel()
-
-		activeJobs, err := jobs.ListJobs(cycleCtx)
-		if err != nil {
-			log.Printf("[RESOURCE-SYNC] Job query failed: %v", err)
-			return false
-		}
-
-		if len(activeJobs) != 0 {
-			log.Println("[RESOURCE-SYNC] Skipped: active PBS jobs")
-			return true
-		}
-
-		err = TrackResources(
-			cycleCtx,
-			kube,
-			admin,
-			reader,
-			true,
-		)
-
+		err := s.Sync(ctx)
 		if err != nil {
 			log.Printf("[RESOURCE-SYNC] Skipped or failed: %v", err)
 			return false

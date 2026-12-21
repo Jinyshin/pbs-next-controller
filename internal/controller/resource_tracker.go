@@ -13,6 +13,14 @@ import (
 	resourcehelper "k8s.io/component-helpers/resource"
 )
 
+type syncMode int
+
+const (
+	preview syncMode = iota
+	applyIdle
+	applyLive
+)
+
 func TrackResources(
 	ctx context.Context,
 	kube kubernetes.Interface,
@@ -21,19 +29,65 @@ func TrackResources(
 	apply bool,
 ) error {
 
-	vnodes, err := admin.ListNodes(ctx)
+	// Keep the standalone --apply-idle command conservative.
+	mode := preview
+	if apply {
+		mode = applyIdle
+	}
+	return (ResourceSync{Kube: kube, Admin: admin, Reader: reader}).track(ctx, mode, "")
+}
+
+func (s ResourceSync) track(ctx context.Context, mode syncMode, worker string) error {
+	var active string
+	checkHA := func() error {
+		if s.HA == nil {
+			return ctx.Err()
+		}
+		host, err := s.HA.Check(ctx)
+		if err == nil && active != "" && host != active {
+			return errHAUncertain
+		}
+		active = host
+		return err
+	}
+	if err := checkHA(); err != nil {
+		return err
+	}
+	vnodes, err := s.Admin.ListNodes(ctx)
 	if err != nil {
 		return err
 	}
 
+	if len(vnodes) == 0 {
+		return fmt.Errorf("no managed PBS vnodes")
+	}
+	if worker != "" {
+		var target *pbs.VNode
+		for i := range vnodes {
+			if vnodes[i].Worker != worker {
+				continue
+			}
+			if target != nil {
+				return fmt.Errorf("ambiguous vnode mapping for %s", worker)
+			}
+			target = &vnodes[i]
+		}
+		if target == nil {
+			return fmt.Errorf("no managed vnode for %s", worker)
+		}
+		if target.IsOffline() {
+			return fmt.Errorf("%w: %s", pbs.ErrVNodeOffline, target.Name)
+		}
+		vnodes = []pbs.VNode{*target}
+	}
 	// 모든 Namespace의 Pod 조회
-	pods, err := kube.CoreV1().Pods("").
+	pods, err := s.Kube.CoreV1().Pods("").
 		List(ctx, metav1.ListOptions{})
 	if err != nil {
 		return err
 	}
 
-	if apply {
+	if mode == applyIdle {
 		for _, vnode := range vnodes {
 			if vnode.AssignedK8sCPU != 0 {
 				return fmt.Errorf(
@@ -53,6 +107,14 @@ func TrackResources(
 		}
 	}
 
+	byWorker := make(map[string][]*corev1.Pod)
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if pod.Spec.NodeName != "" && !terminal(pod) {
+			byWorker[pod.Spec.NodeName] = append(byWorker[pod.Spec.NodeName], pod)
+		}
+	}
+	var failures error
 	changes := []pbs.NodeUpdate{}
 
 	fmt.Printf("%-12s %10s %10s %10s %10s %10s %10s %10s\n",
@@ -65,62 +127,16 @@ func TrackResources(
 			continue
 		}
 
-		node, err := kube.CoreV1().Nodes().
-			Get(ctx, vnode.Worker, metav1.GetOptions{})
-
+		node, err := s.Kube.CoreV1().Nodes().Get(ctx, vnode.Worker, metav1.GetOptions{})
 		if err != nil {
-			return err
+			failures = errors.Join(failures, fmt.Errorf("%s: %w", vnode.Worker, err))
+			continue
 		}
-
 		allocatable := node.Status.Allocatable.Cpu().MilliValue()
-
-		var normalCPU int64
-		var managedCPU int64
-
-		for _, pod := range pods.Items {
-
-			// 다른 노드 및 종료된 Pod 제외
-			if pod.Spec.NodeName != node.Name ||
-				terminal(&pod) {
-				continue
-			}
-
-			requests := resourcehelper.PodRequests(
-				&pod,
-				resourcehelper.PodResourcesOptions{
-					UseStatusResources: true,
-				},
-			)
-
-			cpu := requests.Cpu().MilliValue()
-
-			// 실제 PBS 할당이 유효한지 확인
-			managed := false
-
-			if pod.Labels[Managed] == "true" &&
-				pod.Annotations[IntentKey] == string(pod.UID) &&
-				pod.Annotations[WorkerKey] == node.Name &&
-				pod.Annotations[JobIDKey] != "" {
-
-				id := pbs.JobID(
-					pod.Annotations[JobIDKey])
-
-				allocation, err := reader.GetAllocation(ctx, id)
-
-				if err == nil &&
-					allocation.JobID == id &&
-					allocation.Status == "allocated" &&
-					allocation.Worker == node.Name &&
-					int64(allocation.K8sCPU)*1000 == cpu {
-					managed = true
-				}
-			}
-
-			if managed {
-				managedCPU += cpu
-			} else {
-				normalCPU += cpu
-			}
+		normalCPU, managedCPU, err := s.requests(ctx, vnode, byWorker[node.Name])
+		if err != nil {
+			failures = errors.Join(failures, fmt.Errorf("%s: %w", node.Name, err))
+			continue
 		}
 
 		target := int(max(int64(0),
@@ -153,10 +169,11 @@ func TrackResources(
 		)
 
 		if target != vnode.AvailableK8sCPU {
-			changes = append(changes, pbs.NodeUpdate{
-				VNode:  vnode.Name,
-				K8sCPU: target,
-			})
+			change := pbs.NodeUpdate{VNode: vnode.Name, K8sCPU: target}
+			if mode == applyLive && ready && allocatable > 0 {
+				change.Expected = &vnode
+			}
+			changes = append(changes, change)
 		}
 
 		if target < vnode.AssignedK8sCPU {
@@ -167,24 +184,58 @@ func TrackResources(
 		}
 	}
 
-	if apply {
-		for _, change := range changes {
-			result, err := admin.UpdateNode(ctx, change)
-			if errors.Is(err, pbs.ErrVNodeOffline) {
-				fmt.Printf("[SYNC] Skipping newly offline vnode %s\n", change.VNode)
-				continue
-			}
-			if err != nil {
-				return err
-			}
-
-			fmt.Printf(
-				"[SYNC] %s k8s_cpu=%d\n",
-				result.Name,
-				result.AvailableK8sCPU,
-			)
-		}
+	if mode == preview || (mode == applyIdle && failures != nil) {
+		return failures
 	}
+	for _, change := range changes {
+		if err := checkHA(); err != nil {
+			return errors.Join(failures, err)
+		}
+		result, err := s.Admin.UpdateNode(ctx, change)
+		if worker == "" && errors.Is(err, pbs.ErrVNodeOffline) {
+			fmt.Printf("[SYNC] Skipping newly offline vnode %s\n", change.VNode)
+			continue
+		}
+		if err != nil {
+			failures = errors.Join(failures, fmt.Errorf("%s: %w", change.VNode, err))
+			continue
+		}
+		fmt.Printf(
+			"[SYNC] %s k8s_cpu=%d\n",
+			result.Name,
+			result.AvailableK8sCPU,
+		)
+	}
+	return errors.Join(failures, checkHA())
+}
 
-	return nil
+// Never double-count a managed Pod or treat an uncertain allocation as unmanaged.
+func (s ResourceSync) requests(ctx context.Context, vnode pbs.VNode, pods []*corev1.Pod) (normal, managed int64, err error) {
+	for _, pod := range pods {
+		requests := resourcehelper.PodRequests(pod, resourcehelper.PodResourcesOptions{UseStatusResources: true})
+		cpu := requests.Cpu().MilliValue()
+		id := pbs.JobID(pod.Annotations[JobIDKey])
+		if (pod.Namespace != Namespace && pod.Namespace != UserNamespace) ||
+			(pod.Labels[Managed] != "true" && pod.Annotations[IntentKey] == "" && id == "") {
+			normal += cpu
+			continue
+		}
+		if pod.Labels[Managed] != "true" || pod.UID == "" || pod.Annotations[IntentKey] != string(pod.UID) ||
+			pod.Annotations[WorkerKey] != vnode.Worker || id == "" || hasGate(pod) {
+			return 0, 0, fmt.Errorf("incomplete PBS identity for %s/%s", pod.Namespace, pod.Name)
+		}
+		allocation, err := s.Reader.GetAllocation(ctx, id)
+		if err != nil {
+			return 0, 0, fmt.Errorf("allocation %s: %w", id, err)
+		}
+		if allocation.JobID != id || allocation.Status != "allocated" || allocation.Worker != vnode.Worker ||
+			allocation.VNode != vnode.Name || int64(allocation.K8sCPU)*1000 != cpu {
+			return 0, 0, fmt.Errorf("inconsistent PBS allocation %s", id)
+		}
+		managed += cpu
+	}
+	if managed > int64(vnode.AssignedK8sCPU)*1000 {
+		return 0, 0, fmt.Errorf("managed requests exceed PBS assignment")
+	}
+	return normal, managed, nil
 }

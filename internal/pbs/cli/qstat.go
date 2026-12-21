@@ -3,7 +3,9 @@ package cli
 import (
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
+	"strings"
 
 	"pbs-next-controller/internal/pbs"
 )
@@ -19,8 +21,14 @@ func (c *Client) GetAllocation(ctx context.Context, id pbs.JobID) (pbs.Allocatio
 	}
 	var response struct {
 		Jobs map[string]struct {
-			State     string `json:"job_state"`
-			ExecVNode string `json:"exec_vnode"`
+			State      string          `json:"job_state"`
+			Name       string          `json:"Job_Name"`
+			Owner      string          `json:"Job_Owner"`
+			RunCount   json.RawMessage `json:"run_count"`
+			Rerunnable json.RawMessage `json:"Rerunable"`
+			Executable string          `json:"executable"`
+			Arguments  string          `json:"argument_list"`
+			ExecVNode  string          `json:"exec_vnode"`
 		}
 	}
 	if err := json.Unmarshal(out, &response); err != nil {
@@ -32,6 +40,13 @@ func (c *Client) GetAllocation(ctx context.Context, id pbs.JobID) (pbs.Allocatio
 	}
 	result.JobID = id
 	result.PBSState = job.State
+	result.Name = job.Name
+	result.Owner, _, _ = strings.Cut(job.Owner, "@")
+	result.RunCount, _ = quantity(job.RunCount)
+	result.Rerunnable = string(job.Rerunnable) == "true" || strings.EqualFold(string(job.Rerunnable), `"True"`)
+	var exe, arg string
+	result.SleepInfinity = xml.Unmarshal([]byte(job.Executable), &exe) == nil && exe == "/bin/sleep" &&
+		xml.Unmarshal([]byte(job.Arguments), &arg) == nil && arg == "infinity"
 	switch job.State {
 	case "Q", "H", "W":
 		result.Status = "pending"
@@ -60,4 +75,13 @@ func (c *Client) GetAllocation(ctx context.Context, id pbs.JobID) (pbs.Allocatio
 		return pbs.AllocationResult{}, fmt.Errorf("%w: unsupported job_state %q for %s", pbs.ErrProtocol, job.State, id)
 	}
 	return result, nil
+}
+
+// RerunJob never forces or retries a request: PBS may have acted before a timeout.
+func (c *Client) RerunJob(ctx context.Context, id pbs.JobID) error {
+	if err := id.Validate(); err != nil {
+		return err
+	}
+	_, err := c.command(ctx, "qrerun", string(id))
+	return err
 }

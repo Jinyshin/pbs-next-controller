@@ -20,6 +20,9 @@ func TestHoldUntilReleased(t *testing.T) {
 
 	input := buildSubmitInput(req)
 
+	if input["rerunnable"] != true {
+		t.Fatal("placeholder must support qrerun")
+	}
 	args := input["commandArgs"].([]string)
 
 	if len(args) != 1 || args[0] != "infinity" {
@@ -28,6 +31,12 @@ func TestHoldUntilReleased(t *testing.T) {
 
 	resources := input["resourcesRequested"].(map[string]any)
 
+	if resources["jobPlacement"] != 5 {
+		t.Fatalf("expected VScatter (5), got %v", resources["jobPlacement"])
+	}
+	if _, exists := resources["jobPlacementRescGroupName"]; exists {
+		t.Fatal("placeholder must omit the placement group")
+	}
 	if _, exists := resources["jobResources"]; exists {
 		t.Fatal("jobResources must be omitted when walltime is unset")
 	}
