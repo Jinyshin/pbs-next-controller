@@ -1,0 +1,5 @@
+{
+  "k8s-worker01": "worker01",
+  "k8s-worker02": "worker02",
+  "hybrid-worker03": "worker03"
+}
