@@ -84,5 +84,14 @@ func (r *PodReconciler) recoverSubmission(
 		)
 	}
 
+	if r.WorkloadTypeEnabled {
+		a, err := r.Allocation.GetAllocation(ctx, id)
+		if err != nil {
+			return "", err
+		}
+		if a.JobID != id || !r.matchesIdentity(pod, a) {
+			return "", fmt.Errorf("cannot confirm recovered placeholder identity for %s", id)
+		}
+	}
 	return id, nil
 }

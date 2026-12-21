@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"pbs-next-controller/internal/pbs"
@@ -135,6 +136,9 @@ func (r *PodReconciler) releaseAllocation(
 		return wait, nil
 	}
 
+	if !r.validWorkload(pod, allocation) {
+		return ctrl.Result{}, fmt.Errorf("cannot confirm placeholder before deleting %s", id)
+	}
 	_, err = r.Jobs.DeleteJob(ctx, id)
 
 	if err != nil && !errors.Is(err, pbs.ErrNotFound) {

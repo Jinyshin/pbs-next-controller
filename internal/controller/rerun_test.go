@@ -67,7 +67,7 @@ func newRerunFixture(t *testing.T) *rerunFixture {
 	scheme.AddKnownTypeWithName(allocationGVK, sub)
 	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(sub).WithObjects(n, m, p, agent, sub).Build()
 	f := &retryPBS{total: 7, job: pbs.AllocationResult{JobID: "82.master", Name: "pn-poduid", Owner: "pbsworks", PBSState: "R", Status: "allocated", VNode: "k8s-worker01", Worker: "worker01", K8sCPU: 8, NCPUs: 1, SleepInfinity: true, Rerunnable: true, RunCount: 1}}
-	r := &PodReconciler{Client: c, Reader: c, Allocation: f, Rerun: f, RerunOwner: "pbsworks", SyncWorker: func(context.Context, string) error { return nil }}
+	r := &PodReconciler{Client: c, Reader: c, Allocation: f, Rerun: f, PlaceholderOwner: "pbsworks", SyncWorker: func(context.Context, string) error { return nil }}
 	return &rerunFixture{t, r, f, client.ObjectKeyFromObject(p)}
 }
 func (x *rerunFixture) pod() *corev1.Pod {
@@ -132,7 +132,7 @@ func TestRerunUnknownAfterRestart(t *testing.T) {
 	x.expire()
 	x.f.failure = context.DeadlineExceeded
 	x.tick(1, true)
-	x.r = &PodReconciler{Client: x.r.Client, Reader: x.r.Reader, Allocation: x.f, Rerun: x.f, RerunOwner: "pbsworks", SyncWorker: x.r.SyncWorker}
+	x.r = &PodReconciler{Client: x.r.Client, Reader: x.r.Reader, Allocation: x.f, Rerun: x.f, PlaceholderOwner: "pbsworks", SyncWorker: x.r.SyncWorker}
 	x.tick(1, true)
 	x.f.job.Worker = "worker02"
 	x.f.job.VNode = "k8s-worker02"
@@ -328,7 +328,7 @@ func TestRerunObserveDeadline(t *testing.T) {
 			x.phase("Uncertain")
 			reads := probe.reads
 			// Rebuild the reconciler as a new leader.
-			x.r = &PodReconciler{Client: x.r.Client, Reader: x.r.Reader, Allocation: probe, Rerun: probe, RerunOwner: "pbsworks", SyncWorker: x.r.SyncWorker, retryClock: func() time.Time { return now }}
+			x.r = &PodReconciler{Client: x.r.Client, Reader: x.r.Reader, Allocation: probe, Rerun: probe, PlaceholderOwner: "pbsworks", SyncWorker: x.r.SyncWorker, retryClock: func() time.Time { return now }}
 			now = now.Add(29 * time.Second)
 			x.poll(time.Second)
 			if probe.reads != reads {

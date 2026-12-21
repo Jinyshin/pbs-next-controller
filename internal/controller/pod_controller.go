@@ -33,13 +33,14 @@ const (
 )
 
 type PodReconciler struct {
-	retryClock    func() time.Time
-	HA            *HAReadiness
-	SyncLock      *sync.Mutex
-	SyncResources func(context.Context) error
-	SyncWorker    func(context.Context, string) error
-	Rerun         rerunClient
-	RerunOwner    string
+	WorkloadTypeEnabled bool
+	retryClock          func() time.Time
+	HA                  *HAReadiness
+	SyncLock            *sync.Mutex
+	SyncResources       func(context.Context) error
+	SyncWorker          func(context.Context, string) error
+	Rerun               rerunClient
+	PlaceholderOwner    string
 	client.Client
 	Reader     client.Reader
 	Jobs       pbs.JobClient
@@ -321,6 +322,9 @@ func (r *PodReconciler) Reconcile(
 			HoldUntilReleased: true,
 		}
 
+		if r.WorkloadTypeEnabled {
+			request.WorkloadType = pbs.WorkloadK8s
+		}
 		id, err = r.Jobs.SubmitJob(ctx, request)
 		if err != nil {
 			if errors.Is(err, pbs.ErrActiveServerUnavailable) {
@@ -386,6 +390,9 @@ func (r *PodReconciler) Reconcile(
 
 	// 3. PBS Scheduler의 할당 결과 확인
 	allocation, err := r.Allocation.GetAllocation(ctx, id)
+	if err == nil && allocation.Status == "allocated" && !r.validWorkload(pod, allocation) {
+		return ctrl.Result{}, fmt.Errorf("cannot confirm placeholder identity for %s", id)
+	}
 	if retry.inFlight() {
 		if err != nil {
 			return r.waitForRerun(ctx, pod, retry, "PBS job lookup failed", false)
@@ -576,4 +583,20 @@ func (r *PodReconciler) SetupWithManager(
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&corev1.Pod{}).
 		Complete(r)
+}
+
+// A workload label selects the sharing group. Also bind it to this Pod
+// before opening the gate, accepting recovery or modifying a live job.
+func (r *PodReconciler) validWorkload(p *corev1.Pod, a pbs.AllocationResult) bool {
+	if !r.WorkloadTypeEnabled {
+		return true
+	}
+	return p.Annotations[JobIDKey] == string(a.JobID) && r.matchesIdentity(p, a)
+}
+
+func (r *PodReconciler) matchesIdentity(p *corev1.Pod, a pbs.AllocationResult) bool {
+	return (!r.WorkloadTypeEnabled || a.WorkloadType == pbs.WorkloadK8s) &&
+		p.UID != "" && p.Annotations[IntentKey] == string(p.UID) && a.JobID.Validate() == nil &&
+		a.Name == "pn-"+strings.ReplaceAll(string(p.UID), "-", "") && a.SleepInfinity &&
+		(a.Owner != "" && a.Owner == r.PlaceholderOwner) && (a.PBSState != "R" || a.NCPUs == 1)
 }
