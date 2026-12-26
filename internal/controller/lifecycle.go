@@ -3,7 +3,6 @@ package controller
 import (
 	"context"
 	"errors"
-	"fmt"
 	"time"
 
 	"pbs-next-controller/internal/pbs"
@@ -16,6 +15,16 @@ import (
 )
 
 const ReleaseKey = "pbs-next.io/release-requested"
+
+// A deleting Pod can be stuck in Pending forever if it never bound.
+func pendingCancellation(p *corev1.Pod) bool {
+	return p.DeletionTimestamp != nil && p.Spec.NodeName == "" &&
+		p.Status.Phase == corev1.PodPending && p.Status.StartTime == nil &&
+		p.Status.HostIP == "" && p.Status.PodIP == "" &&
+		len(p.Status.ContainerStatuses) == 0 && len(p.Status.InitContainerStatuses) == 0 &&
+		len(p.Status.EphemeralContainerStatuses) == 0 && p.Annotations[WorkerKey] != "" &&
+		p.Spec.NodeSelector["kubernetes.io/hostname"] == p.Annotations[WorkerKey]
+}
 
 func (r *PodReconciler) releaseAllocation(
 	ctx context.Context,
@@ -96,6 +105,19 @@ func (r *PodReconciler) releaseAllocation(
 			allocation.PBSState == "F"
 	}
 
+	// Re-read from the API after the PBS lookup. A concurrent bind, a
+	// replacement Pod or a new status must be evaluated from scratch.
+	if !terminal(pod) && !hasGate(pod) && pod.DeletionTimestamp != nil {
+		current := &corev1.Pod{}
+		if err := r.Reader.Get(ctx, client.ObjectKeyFromObject(pod), current); err != nil {
+			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		if current.UID != pod.UID || current.ResourceVersion != pod.ResourceVersion ||
+			!pendingCancellation(current) {
+			return wait, nil
+		}
+	}
+
 	// 실제 종료가 확인된 경우에만 Finalizer 제거
 	if finished {
 		if err := r.recordAllocation(
@@ -136,9 +158,6 @@ func (r *PodReconciler) releaseAllocation(
 		return wait, nil
 	}
 
-	if !r.validWorkload(pod, allocation) {
-		return ctrl.Result{}, fmt.Errorf("cannot confirm placeholder before deleting %s", id)
-	}
 	_, err = r.tenantFor(pod.Namespace).Jobs.DeleteJob(ctx, id)
 
 	if err != nil && !errors.Is(err, pbs.ErrNotFound) {

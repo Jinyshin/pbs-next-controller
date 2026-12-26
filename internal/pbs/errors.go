@@ -4,6 +4,7 @@ import "errors"
 
 // Use errors.Is to distinguish PBS outcomes from ordinary transport failures.
 var (
+	ErrSubmitRejected          = errors.New("PBS rejected submission")
 	ErrNotStarted              = errors.New("PBS command did not start")
 	ErrVNodeOffline            = errors.New("PBS vnode is offline")
 	ErrActiveServerUnavailable = errors.New("PBS active server unavailable")

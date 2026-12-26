@@ -21,11 +21,13 @@ type gateAllocationReader struct {
 }
 
 func (m gateAllocationReader) GetAllocation(_ context.Context, id pbs.JobID) (pbs.AllocationResult, error) {
-	a := pbs.AllocationResult{JobID: id, Worker: "worker01", VNode: "k8s-worker01", NCPUs: 4, Status: "allocated"}
+	a := pbs.AllocationResult{JobID: id, Worker: "worker01", VNode: "k8s-worker01", NCPUs: 4, Status: "allocated",
+		Name: "pn-uidfirst", Owner: "pbsworks", SleepInfinity: true, PBSState: "R"}
 	if id == "2.fake" {
+		a.Name = "pn-uidnext"
 		a.NCPUs = m.next
 		if m.pending {
-			a.Status = "pending"
+			a.PBSState, a.Status = "Q", "pending"
 		}
 	}
 	return a, nil
@@ -100,7 +102,7 @@ func TestGateCPUCapacity(t *testing.T) {
 				objects = append(objects, sub)
 			}
 			c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(sub).WithObjects(objects...).Build()
-			r := &PodReconciler{Reader: c, Client: c, Allocation: gateAllocationReader{tc.extra, tc.pending}}
+			r := &PodReconciler{PlaceholderOwner: "pbsworks", Reader: c, Client: c, Allocation: gateAllocationReader{tc.extra, tc.pending}}
 			key := client.ObjectKeyFromObject(next)
 			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
 			if err != nil {

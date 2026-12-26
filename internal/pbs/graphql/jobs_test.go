@@ -155,3 +155,31 @@ func TestDeleteOutcomes(t *testing.T) {
 		})
 	}
 }
+
+func TestSubmitRejectionBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		status   int
+		body     string
+		rejected bool
+	}{
+		{"unauthorized", 401, "", true},
+		{"forbidden", 403, "", true},
+		{"PBS permission", 200, `{"data":{"createJob":{"error":{"errorCode":15007}}}}`, true},
+		{"partial result", 200, `{"data":{"createJob":{"node":{"jobId":"1.pbs"},"error":{"errorCode":15007}}}}`, false},
+		{"field permission", 200, `{"data":null,"errors":[{"path":["createJob","node"],"extensions":{"code":"FORBIDDEN"}}]}`, false},
+		{"gateway", 502, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, tc.body)
+			})
+			_, err := c.SubmitJob(t.Context(), exampleRequest())
+			if err == nil || errors.Is(err, pbs.ErrNotStarted) || errors.Is(err, pbs.ErrSubmitRejected) != tc.rejected ||
+				errors.Is(err, pbs.ErrUncertain) == tc.rejected {
+				t.Fatalf("unexpected submit outcome: %v", err)
+			}
+		})
+	}
+}

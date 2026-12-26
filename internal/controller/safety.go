@@ -45,9 +45,6 @@ func (r *PodReconciler) checkActiveAllocation(
 		return fmt.Errorf("cannot verify PBS job %s: %w", id, err)
 	}
 
-	if allocation.Status == "allocated" && !r.validWorkload(pod, allocation) {
-		return fmt.Errorf("cannot confirm active placeholder identity for %s", id)
-	}
 	if allocation.Status != "allocated" ||
 		allocation.JobID != id ||
 		allocation.NCPUs != cpu ||
@@ -148,8 +145,11 @@ func (r *PodReconciler) checkActiveAllocations(
 		}
 
 		if hasGate(&pod) {
+			// Another UID can enter PBS while this one is still gated. Its
+			// unknown placement continues to block gate release on any worker.
 			if pod.Annotations[IntentKey] != "" &&
-				pod.Annotations[JobIDKey] == "" {
+				pod.Annotations[JobIDKey] == "" &&
+				(worker != "" || pod.Spec.NodeName != "" || pod.Annotations[IntentKey] != string(pod.UID)) {
 				return fmt.Errorf(
 					"Pod %s submission uncertain", pod.Name)
 			}

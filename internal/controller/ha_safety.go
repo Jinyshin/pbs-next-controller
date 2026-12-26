@@ -144,6 +144,13 @@ func (h *HAReadiness) confirm(key, host, fingerprint string) bool {
 	return false
 }
 
+// An R observation without placement never proves loss, even after the
+// confirmation window. Discard any prior negative observation on this read.
+func incompleteRunning(a pbs.AllocationResult) bool {
+	return a.PBSState == "R" && (a.Status != "allocated" ||
+		a.Worker == "" || a.VNode == "" || a.NCPUs <= 0)
+}
+
 func (r *PodReconciler) readHAAllocation(
 	ctx context.Context,
 	pod *corev1.Pod,
@@ -153,8 +160,24 @@ func (r *PodReconciler) readHAAllocation(
 	release bool,
 ) (pbs.AllocationResult, error) {
 
+	read := func() (pbs.AllocationResult, error) {
+		a, err := r.Allocation.GetAllocation(ctx, id)
+		if err != nil {
+			return a, err
+		}
+		if a.JobID != id || a.PBSState == "" || incompleteRunning(a) {
+			return pbs.AllocationResult{}, fmt.Errorf("%w: incomplete or mismatched PBS allocation for %s", pbs.ErrProtocol, id)
+		}
+		// Never act on a different owner's state, including Q and F.
+		// History may omit the command once a Job has finished.
+		if (a.PBSState == "F" && !r.matchesOwnerAndName(pod, a)) ||
+			(a.PBSState != "F" && !r.validWorkload(pod, a)) {
+			return pbs.AllocationResult{}, fmt.Errorf("cannot confirm PBS placeholder identity for %s", id)
+		}
+		return a, nil
+	}
 	if r.HA == nil {
-		return r.Allocation.GetAllocation(ctx, id)
+		return read()
 	}
 
 	key := string(pod.UID) + "/active"
@@ -174,7 +197,7 @@ func (r *PodReconciler) readHAAllocation(
 		return uncertain(err)
 	}
 
-	allocation, readErr := r.Allocation.GetAllocation(ctx, id)
+	allocation, readErr := read()
 
 	after, err := r.HA.Check(ctx)
 	if err != nil {
@@ -195,13 +218,9 @@ func (r *PodReconciler) readHAAllocation(
 
 	if readErr == nil {
 		if release {
-			if allocation.JobID != id {
-				return uncertain(errors.New("PBS job ID mismatch"))
-			}
 			suspect = allocation.PBSState == "F"
 		} else {
 			suspect = allocation.Status != "allocated" ||
-				allocation.JobID != id ||
 				allocation.NCPUs != cpu ||
 				allocation.Worker != worker
 		}

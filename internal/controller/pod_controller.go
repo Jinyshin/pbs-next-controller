@@ -17,6 +17,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 )
 
 const (
@@ -162,7 +163,7 @@ func (r *PodReconciler) Reconcile(
 	if terminal(pod) || pod.DeletionTimestamp != nil {
 
 		if !terminal(pod) &&
-			(pod.Spec.NodeName != "" || !hasGate(pod)) {
+			(pod.Spec.NodeName != "" || (!hasGate(pod) && !pendingCancellation(pod))) {
 			return wait, nil
 		}
 
@@ -289,9 +290,9 @@ func (r *PodReconciler) Reconcile(
 		}
 
 		if err := r.recordAllocation(
-			ctx, pod, "Submitting", nil,
+			ctx, pod, "Submitting", map[string]any{"message": ""},
 		); err != nil {
-			return ctrl.Result{}, err
+			return ctrl.Result{}, errors.Join(err, r.clearUnsent(ctx, pod))
 		}
 
 		request := pbs.JobRequest{
@@ -307,22 +308,29 @@ func (r *PodReconciler) Reconcile(
 		}
 		id, err = r.tenantFor(pod.Namespace).Jobs.SubmitJob(ctx, request)
 		if err != nil {
-			if errors.Is(err, pbs.ErrActiveServerUnavailable) {
-				// GraphQL 요청을 전송하기 전에 실패한 경우만
-				// submit intent를 제거하고 다시 시도한다.
-				previous := pod.DeepCopy()
-				delete(pod.Annotations, IntentKey)
-
-				if patchErr := r.save(ctx, previous, pod); patchErr != nil {
-					return ctrl.Result{}, patchErr
+			// Only explicit proof of non-acceptance allows another submission.
+			if id == "" && !errors.Is(err, pbs.ErrUncertain) &&
+				(errors.Is(err, pbs.ErrNotStarted) || errors.Is(err, pbs.ErrActiveServerUnavailable) ||
+					errors.Is(err, pbs.ErrSubmitRejected)) {
+				message := "PBS request not sent"
+				if errors.Is(err, pbs.ErrSubmitRejected) {
+					message = "PBS rejected submission"
 				}
-
-				logger.Info("Waiting for active PBS server")
+				logger.Info(message)
+				statusErr := r.recordAllocation(ctx, pod, "Failed", map[string]any{"message": message})
+				if cleanupErr := errors.Join(statusErr, r.clearUnsent(ctx, pod)); cleanupErr != nil {
+					return ctrl.Result{}, cleanupErr
+				}
 				return wait, nil
 			}
 
-			logger.Error(err, "PBS submit failed or uncertain")
-			return ctrl.Result{}, nil
+			logger.Error(err, "PBS submission outcome unknown")
+			if err := r.recordAllocation(ctx, pod, "Uncertain", map[string]any{
+				"message": "PBS submission outcome unknown",
+			}); err != nil {
+				return ctrl.Result{}, err
+			}
+			return wait, nil
 		}
 
 		if err := r.recordAllocation(
@@ -409,8 +417,8 @@ func (r *PodReconciler) Reconcile(
 
 	if allocation.Status != "allocated" ||
 		allocation.JobID != id ||
-		allocation.NCPUs != cpu ||
-		allocation.Worker == "" {
+		allocation.PBSState != "R" || allocation.NCPUs != cpu ||
+		allocation.Worker == "" || allocation.VNode == "" {
 		return ctrl.Result{}, fmt.Errorf(
 			"invalid or inactive PBS allocation for %s", id)
 	}
@@ -551,21 +559,22 @@ func (r *PodReconciler) SetupWithManager(
 ) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&corev1.Pod{}).
+		WithEventFilter(predicate.Funcs{UpdateFunc: shouldReconcileUpdate}).
 		Complete(r)
 }
 
-// A workload label selects the sharing group. Also bind it to this Pod
-// before opening the gate, accepting recovery or modifying a live job.
+// Always bind the placeholder to this Pod. Only the sharing group is optional.
 func (r *PodReconciler) validWorkload(p *corev1.Pod, a pbs.AllocationResult) bool {
-	if !r.WorkloadTypeEnabled {
-		return true
-	}
 	return p.Annotations[JobIDKey] == string(a.JobID) && r.matchesIdentity(p, a)
 }
 
 func (r *PodReconciler) matchesIdentity(p *corev1.Pod, a pbs.AllocationResult) bool {
 	return (!r.WorkloadTypeEnabled || a.WorkloadType == pbs.WorkloadK8s) &&
 		p.UID != "" && p.Annotations[IntentKey] == string(p.UID) && a.JobID.Validate() == nil &&
-		a.Name == "pn-"+strings.ReplaceAll(string(p.UID), "-", "") && a.SleepInfinity &&
-		(a.Owner != "" && a.Owner == r.tenantFor(p.Namespace).Owner) && (a.PBSState != "R" || a.NCPUs > 0)
+		r.matchesOwnerAndName(p, a) && a.SleepInfinity && !incompleteRunning(a)
+}
+
+func (r *PodReconciler) matchesOwnerAndName(p *corev1.Pod, a pbs.AllocationResult) bool {
+	return a.Owner != "" && a.Owner == r.tenantFor(p.Namespace).Owner &&
+		a.Name == "pn-"+strings.ReplaceAll(string(p.UID), "-", "")
 }

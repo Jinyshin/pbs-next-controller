@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"pbs-next-controller/internal/pbs"
+	"pbs-next-controller/internal/translator"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -84,13 +85,20 @@ func (r *PodReconciler) recoverSubmission(
 		)
 	}
 
-	if r.WorkloadTypeEnabled {
-		a, err := r.Allocation.GetAllocation(ctx, id)
+	a, err := r.Allocation.GetAllocation(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if a.JobID != id || !r.matchesIdentity(pod, a) {
+		return "", fmt.Errorf("cannot confirm recovered placeholder identity for %s", id)
+	}
+	if a.PBSState == "R" {
+		cpu, err := translator.RequestedCPU(pod)
 		if err != nil {
 			return "", err
 		}
-		if a.JobID != id || !r.matchesIdentity(pod, a) {
-			return "", fmt.Errorf("cannot confirm recovered placeholder identity for %s", id)
+		if a.NCPUs != cpu {
+			return "", fmt.Errorf("recovered PBS job %s has unexpected ncpus", id)
 		}
 	}
 	return id, nil

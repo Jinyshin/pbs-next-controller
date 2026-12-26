@@ -14,7 +14,7 @@ var _ pbs.JobClient = (*Client)(nil)
 
 func (c *Client) SubmitJob(ctx context.Context, req pbs.JobRequest) (pbs.JobID, error) {
 	if err := req.Validate(); err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %w", pbs.ErrNotStarted, err)
 	}
 	input := buildSubmitInput(req)
 	var data struct{ CreateJob payload }
@@ -22,7 +22,15 @@ func (c *Client) SubmitJob(ctx context.Context, req pbs.JobRequest) (pbs.JobID, 
 		return "", submitError(req, err)
 	}
 	if e := data.CreateJob.Error; e != nil {
-		return "", e.asError("SubmitJob", c.token)
+		err := e.asError("SubmitJob", c.token)
+		// An ID or result node can indicate partial success. Never replay it.
+		if e.JobID != "" || data.CreateJob.Node != nil {
+			return "", submitError(req, fmt.Errorf("%w: %w", pbs.ErrUncertain, err))
+		}
+		if errors.Is(err, pbs.ErrPermission) {
+			return "", fmt.Errorf("%w: %w", pbs.ErrSubmitRejected, err)
+		}
+		return "", err
 	}
 	job, err := data.CreateJob.Node.job("")
 	if err != nil {

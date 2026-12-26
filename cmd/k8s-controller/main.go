@@ -55,7 +55,7 @@ func main() {
 		}
 		workloadEnabled = enabled
 	}
-	if workloadEnabled && *owner == "" {
+	if *owner == "" {
 		log.Fatal("workload validation requires a PBS placeholder owner")
 	}
 
@@ -118,10 +118,6 @@ func main() {
 	tokens, err := config.LoadTenantTokens()
 	if err != nil {
 		log.Fatal(err)
-	}
-
-	if len(tokens) > 0 && !workloadEnabled {
-		log.Fatal("tenant mode requires workload identity validation")
 	}
 
 	tenants := make(map[string]controller.Tenant)

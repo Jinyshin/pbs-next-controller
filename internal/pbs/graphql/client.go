@@ -108,7 +108,7 @@ type envelope struct {
 func (c *Client) Execute(ctx context.Context, operationName, query string, variables any, result any) error {
 	body, err := json.Marshal(map[string]any{"operationName": operationName, "query": query, "variables": variables})
 	if err != nil {
-		return fmt.Errorf("%s encode request: %w", operationName, err)
+		return fmt.Errorf("%w: %s encode request: %w", pbs.ErrNotStarted, operationName, err)
 	}
 	endpoint := c.endpoint
 	if c.resolveEndpoint != nil {
@@ -120,12 +120,12 @@ func (c *Client) Execute(ctx context.Context, operationName, query string, varia
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("%s build request: %w", operationName, err)
+		return fmt.Errorf("%w: %s build request: %w", pbs.ErrNotStarted, operationName, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 	token, err := c.currentToken()
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", pbs.ErrNotStarted, err)
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
 	mutation := operationName == "SubmitJob" || operationName == "DeleteJob"
@@ -153,6 +153,9 @@ func (c *Client) Execute(ctx context.Context, operationName, query string, varia
 		err := fmt.Errorf("%s HTTP status %d", operationName, resp.StatusCode)
 		switch {
 		case resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden:
+			if operationName == "SubmitJob" {
+				return fmt.Errorf("%w: %w: %w", pbs.ErrSubmitRejected, err, pbs.ErrPermission)
+			}
 			return fmt.Errorf("%w: %w", err, pbs.ErrPermission)
 		case resp.StatusCode >= 500 || resp.StatusCode == http.StatusRequestTimeout:
 			return uncertain(err)
@@ -189,6 +192,11 @@ func (c *Client) Execute(ctx context.Context, operationName, query string, varia
 		err := fmt.Errorf("%s GraphQL errors: %s", operationName, strings.Join(msgs, "; "))
 		if denied {
 			err = fmt.Errorf("%w: %w", err, pbs.ErrPermission)
+		}
+		// Even an authorization error on a result field can occur after
+		// createJob ran. Only explicit refusals permit replay.
+		if operationName == "SubmitJob" {
+			return uncertain(err)
 		}
 		if deleteExecutionError || (!denied && len(out.Data) > 0 && string(out.Data) != "null") {
 			return uncertain(err)

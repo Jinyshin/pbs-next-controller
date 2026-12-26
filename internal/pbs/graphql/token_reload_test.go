@@ -2,11 +2,14 @@ package graphql
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"pbs-next-controller/internal/pbs"
 )
 
 func TestTokenReload(t *testing.T) {
@@ -74,5 +77,22 @@ func TestTokenReload(t *testing.T) {
 	case <-received:
 		t.Fatal("invalid token must not be sent")
 	default:
+	}
+}
+
+func TestMissingTokenIsPreSend(t *testing.T) {
+	c := testClient(t, func(http.ResponseWriter, *http.Request) { t.Error("unexpected HTTP request") })
+	path := filepath.Join(t.TempDir(), "test.jwt")
+	if err := os.WriteFile(path, []byte("test"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.SetTokenFile(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.SubmitJob(t.Context(), exampleRequest()); !errors.Is(err, pbs.ErrNotStarted) || !errors.Is(err, os.ErrNotExist) || errors.Is(err, pbs.ErrUncertain) {
+		t.Fatalf("unexpected outcome: %v", err)
 	}
 }
