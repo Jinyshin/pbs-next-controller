@@ -49,7 +49,7 @@ func (r *PodReconciler) recoverSubmission(
 		return "", err
 	}
 
-	jobs, err := r.Jobs.ListJobs(ctx)
+	jobs, err := r.tenantFor(pod.Namespace).Jobs.ListJobs(ctx)
 	if err != nil {
 		return "", err
 	}

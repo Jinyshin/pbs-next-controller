@@ -24,7 +24,7 @@ func (a *trackerAdmin) UpdateNode(_ context.Context, c pbs.NodeUpdate) (pbs.VNod
 	if c.VNode == a.offlineOnWrite {
 		return pbs.VNode{}, fmt.Errorf("%w: %s", pbs.ErrVNodeOffline, c.VNode)
 	}
-	return pbs.VNode{Name: c.VNode, AvailableK8sCPU: c.K8sCPU}, nil
+	return pbs.VNode{Name: c.VNode, AvailableNCPUs: c.NCPUs}, nil
 }
 
 func TestTrackResourcesOffline(t *testing.T) {
@@ -41,8 +41,8 @@ func TestTrackResourcesOffline(t *testing.T) {
 	} {
 		t.Run(tc.state, func(t *testing.T) {
 			a := &trackerAdmin{nodes: []pbs.VNode{
-				{Name: "k8s-worker01", Worker: "worker01", State: tc.state, AvailableK8sCPU: 4, AssignedK8sCPU: tc.assigned},
-				{Name: "k8s-worker02", Worker: "worker02", State: "free", AvailableK8sCPU: 4},
+				{Name: "k8s-worker01", Worker: "worker01", State: tc.state, AvailableNCPUs: 4, AssignedNCPUs: tc.assigned},
+				{Name: "k8s-worker02", Worker: "worker02", State: "free", AvailableNCPUs: 4},
 			}, offlineOnWrite: tc.offlineOnWrite}
 			node := func(name string) *corev1.Node {
 				return &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: name}, Status: corev1.NodeStatus{
@@ -65,7 +65,7 @@ func TestTrackResourcesOffline(t *testing.T) {
 			if tc.offlineOnWrite != "" {
 				want = 2
 			}
-			if len(a.writes) != want || a.writes[want-1] != (pbs.NodeUpdate{VNode: "k8s-worker02", K8sCPU: 8}) {
+			if len(a.writes) != want || a.writes[want-1] != (pbs.NodeUpdate{VNode: "k8s-worker02", NCPUs: 8}) {
 				t.Fatalf("unexpected updates: %+v", a.writes)
 			}
 		})

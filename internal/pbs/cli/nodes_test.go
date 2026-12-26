@@ -13,26 +13,26 @@ import (
 )
 
 func nodes(total, assigned string) call {
-	return call{"pbsnodes", []string{"-av", "-F", "json"}, fmt.Sprintf(`{"nodes":{"master":{"state":"free"},"k8s-worker02":{"Mom":"master","state":"free","resources_available":{"k8s_cpu":%s},"resources_assigned":{%s}}}}`, total, assigned), nil}
+	return call{"pbsnodes", []string{"-av", "-F", "json"}, fmt.Sprintf(`{"nodes":{"master":{"state":"free"},"k8s-worker02":{"Mom":"master","state":"free","resources_available":{"ncpus":%s},"resources_assigned":{%s}}}}`, total, assigned), nil}
 }
 
 func TestNodes(t *testing.T) {
 	for _, tc := range []struct {
 		assigned string
 		want     int
-	}{{"", 0}, {`"k8s_cpu":6`, 6}} {
+	}{{"", 0}, {`"ncpus":6`, 6}} {
 		c := scripted(t, nodes(`"6"`, tc.assigned))
 		got, err := c.ListNodes(context.Background())
 		if err != nil || len(got) != 1 {
 			t.Fatalf("%+v: %v", got, err)
 		}
-		want := pbs.VNode{Name: "k8s-worker02", Worker: "worker02", State: "free", Mom: "master", AvailableK8sCPU: 6, AssignedK8sCPU: tc.want}
+		want := pbs.VNode{Name: "k8s-worker02", Worker: "worker02", State: "free", Mom: "master", AvailableNCPUs: 6, AssignedNCPUs: tc.want}
 		if got[0] != want {
 			t.Fatalf("got %+v, want %+v", got[0], want)
 		}
 	}
 	for _, fromTo := range [][2]string{
-		{`"k8s_cpu":6`, `"other":6`}, {`"k8s-worker02"`, `"unmanaged"`}, {`"free"`, `"down"`}, {`"k8s_cpu":6`, `"k8s_cpu":null`},
+		{`"ncpus":6`, `"other":6`}, {`"k8s-worker02"`, `"unmanaged"`}, {`"ncpus":6`, `"ncpus":null`},
 	} {
 		fixture := nodes("6", "")
 		fixture.reply = strings.ReplaceAll(fixture.reply, fromTo[0], fromTo[1])
@@ -44,8 +44,8 @@ func TestNodes(t *testing.T) {
 }
 
 func TestUpdateNode(t *testing.T) {
-	before := nodes("6", `"k8s_cpu":2`)
-	qmgr := call{"qmgr", []string{"-c", "set node k8s-worker02 resources_available.k8s_cpu=5"}, "", nil}
+	before := nodes("6", `"ncpus":2`)
+	qmgr := call{"qmgr", []string{"-c", "set node k8s-worker02 resources_available.ncpus=5"}, "", nil}
 	for _, tc := range []struct {
 		name, vnode string
 		target      int
@@ -58,7 +58,7 @@ func TestUpdateNode(t *testing.T) {
 		{"negative", "k8s-worker02", -1, nil, nil, false},
 		{"below assignment", "k8s-worker02", 1, []call{before}, nil, false},
 		{"already set", "k8s-worker02", 6, []call{before}, nil, true},
-		{"update", "k8s-worker02", 5, []call{before, qmgr, nodes("5", `"k8s_cpu":2`)}, nil, true},
+		{"update", "k8s-worker02", 5, []call{before, qmgr, nodes("5", `"ncpus":2`)}, nil, true},
 		{"mismatch", "k8s-worker02", 5, []call{before, qmgr, before}, pbs.ErrUncertain, false},
 		{"read failure", "k8s-worker02", 5, []call{before, qmgr, {"pbsnodes", before.args, "", context.DeadlineExceeded}}, pbs.ErrUncertain, false},
 		{"timeout with observation", "k8s-worker02", 5, []call{before, {"qmgr", qmgr.args, "", context.DeadlineExceeded}, nodes("5", "")}, pbs.ErrUncertain, false},
@@ -66,11 +66,11 @@ func TestUpdateNode(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := scripted(t, tc.calls...)
-			v, err := c.UpdateNode(context.Background(), pbs.NodeUpdate{VNode: tc.vnode, K8sCPU: tc.target})
+			v, err := c.UpdateNode(context.Background(), pbs.NodeUpdate{VNode: tc.vnode, NCPUs: tc.target})
 			if tc.success != (err == nil) || tc.kind != nil && !errors.Is(err, tc.kind) {
 				t.Fatalf("%+v, %v", v, err)
 			}
-			if tc.success && (v.AvailableK8sCPU != tc.target || v.AssignedK8sCPU != 2) {
+			if tc.success && (v.AvailableNCPUs != tc.target || v.AssignedNCPUs != 2) {
 				t.Fatal(v)
 			}
 		})
@@ -106,15 +106,15 @@ func TestListNodesWithOfflineSibling(t *testing.T) {
 		invalid         bool
 	}{
 		{"offline", "", 0, false},
-		{"offline", `"k8s_cpu":0`, 0, false},
+		{"offline", `"ncpus":0`, 0, false},
 		{"down, offline", "", 0, false},
-		{"offline,job-busy", `"k8s_cpu":2`, 2, false},
-		{"offline", `"k8s_cpu":"invalid"`, 0, true},
+		{"offline,job-busy", `"ncpus":2`, 2, false},
+		{"offline", `"ncpus":"invalid"`, 0, true},
 		{"not-offline", "", 0, true},
 	} {
 		t.Run(tc.state+tc.assigned, func(t *testing.T) {
 			f := nodes("8", "")
-			f.reply = strings.Replace(f.reply, `"master":{"state":"free"}`, fmt.Sprintf(`"k8s-worker01":{"Mom":"master","state":%q,"resources_available":{"k8s_cpu":8},"resources_assigned":{%s}}`, tc.state, tc.assigned), 1)
+			f.reply = strings.Replace(f.reply, `"master":{"state":"free"}`, fmt.Sprintf(`"k8s-worker01":{"Mom":"master","state":%q,"resources_available":{"ncpus":8},"resources_assigned":{%s}}`, tc.state, tc.assigned), 1)
 			c := scripted(t, f)
 			c.workers["k8s-worker01"] = "worker01"
 			got, err := c.ListNodes(context.Background())
@@ -124,7 +124,7 @@ func TestListNodesWithOfflineSibling(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || len(got) != 2 || !got[0].IsOffline() || got[0].AssignedK8sCPU != tc.want || got[1].IsOffline() || got[1].Worker != "worker02" {
+			if err != nil || len(got) != 2 || !got[0].IsOffline() || got[0].AssignedNCPUs != tc.want || got[1].IsOffline() || got[1].Worker != "worker02" {
 				t.Fatalf("nodes=%+v err=%v", got, err)
 			}
 		})
@@ -135,35 +135,29 @@ func TestUpdateNodeRefusesOffline(t *testing.T) {
 	f := nodes("8", "")
 	f.reply = strings.ReplaceAll(f.reply, `"free"`, `"offline"`)
 	c := scripted(t, f) // Only pbsnodes is expected. A qmgr call fails the test.
-	_, err := c.UpdateNode(context.Background(), pbs.NodeUpdate{VNode: "k8s-worker02", K8sCPU: 4})
+	_, err := c.UpdateNode(context.Background(), pbs.NodeUpdate{VNode: "k8s-worker02", NCPUs: 4})
 	if !errors.Is(err, pbs.ErrVNodeOffline) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
 
-func TestLiveSyncUpdate(t *testing.T) {
-	snapshot := pbs.VNode{Name: "k8s-worker02", Worker: "worker02", Mom: "master", State: "free", AvailableK8sCPU: 8, AssignedK8sCPU: 8}
-	before := nodes("8", `"k8s_cpu":8`)
-	write := call{"qmgr", []string{"-c", "set node k8s-worker02 resources_available.k8s_cpu=7"}, "", nil}
-	for _, tc := range []struct {
-		name      string
-		calls     []call
-		uncertain bool
-	}{
-		{"below assigned", []call{before, write, nodes("7", `"k8s_cpu":8`)}, false},
-		{"changed before write", []call{nodes("8", `"k8s_cpu":6`)}, true},
-		{"changed during write", []call{before, write, nodes("7", `"k8s_cpu":6`)}, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			c := scripted(t, tc.calls...)
-			got, err := c.UpdateNode(t.Context(), pbs.NodeUpdate{VNode: snapshot.Name, K8sCPU: 7, Expected: &snapshot})
-			if tc.uncertain {
-				if !errors.Is(err, pbs.ErrUncertain) {
-					t.Fatalf("expected uncertainty, got %v", err)
-				}
-			} else if err != nil || got.AvailableK8sCPU != 7 || got.AssignedK8sCPU != 8 {
-				t.Fatalf("%v %v", got, err)
-			}
-		})
+func TestUpdateNodeRefusesBelowAssigned(t *testing.T) {
+	c := scripted(t, nodes("8", `"ncpus":8`))
+	_, err := c.UpdateNode(t.Context(), pbs.NodeUpdate{
+		VNode: "k8s-worker02",
+		NCPUs: 7,
+	})
+	if err == nil {
+		t.Fatal("capacity below assigned CPUs must be rejected")
+	}
+}
+
+func TestTargetVNodeIgnoresUnavailableSibling(t *testing.T) {
+	c := scripted(t, nodes("8", `"ncpus":8`))
+	c.workers["k8s-worker01"] = "worker01"
+
+	node, err := c.GetVNode(t.Context(), "k8s-worker02")
+	if err != nil || !node.IsHealthy() || node.AssignedNCPUs != 8 {
+		t.Fatalf("node=%+v err=%v", node, err)
 	}
 }

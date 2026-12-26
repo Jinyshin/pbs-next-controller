@@ -30,18 +30,18 @@ type nodeStub struct {
 
 func (s *nodeStub) UpdateNode(ctx context.Context, change pbs.NodeUpdate) (pbs.VNode, error) {
 	s.change = change
-	return pbs.VNode{Name: change.VNode, AvailableK8sCPU: change.K8sCPU}, nil
+	return pbs.VNode{Name: change.VNode, AvailableNCPUs: change.NCPUs}, nil
 }
 
 func TestSubmit(t *testing.T) {
-	args := strings.Fields("jobs submit --name demo --queue workq --k8s-cpu 6 --sleep-seconds 900 --walltime-seconds 1200")
+	args := strings.Fields("jobs submit --name demo --queue workq --ncpus 6 --sleep-seconds 900 --walltime-seconds 1200")
 	jobs := &jobStub{}
 	clients := Clients{Jobs: func() (pbs.JobClient, error) { return jobs, nil }}
 	var out, diag bytes.Buffer
 	if code := Run(context.Background(), args, &out, &diag, clients); code != 0 {
 		t.Fatalf("exit %d, stderr %q", code, diag.String())
 	}
-	want := pbs.JobRequest{Name: "demo", Queue: "workq", K8sCPU: 6, SleepSeconds: 900, WalltimeSeconds: 1200}
+	want := pbs.JobRequest{Name: "demo", Queue: "workq", NCPUs: 6, SleepSeconds: 900, WalltimeSeconds: 1200}
 	if jobs.request != want || out.String() != "{\"jobId\":\"12.master\"}\n" || diag.Len() != 0 {
 		t.Fatalf("request %+v, stdout %q, stderr %q", jobs.request, out.String(), diag.String())
 	}
@@ -56,8 +56,8 @@ func TestSetCPUExplicitZero(t *testing.T) {
 	nodes := &nodeStub{}
 	clients := Clients{Local: func() (LocalClient, error) { return nodes, nil }}
 	var out, diag bytes.Buffer
-	code := Run(context.Background(), strings.Fields("nodes set-cpu --vnode k8s-worker01 --k8s-cpu 0"), &out, &diag, clients)
-	if code != 0 || nodes.change != (pbs.NodeUpdate{VNode: "k8s-worker01", K8sCPU: 0}) || !json.Valid(out.Bytes()) {
+	code := Run(context.Background(), strings.Fields("nodes set-cpu --vnode k8s-worker01 --ncpus 0"), &out, &diag, clients)
+	if code != 0 || nodes.change != (pbs.NodeUpdate{VNode: "k8s-worker01", NCPUs: 0}) || !json.Valid(out.Bytes()) {
 		t.Fatalf("exit %d, change %+v, stdout %q, stderr %q", code, nodes.change, out.String(), diag.String())
 	}
 }

@@ -21,9 +21,9 @@ type gateAllocationReader struct {
 }
 
 func (m gateAllocationReader) GetAllocation(_ context.Context, id pbs.JobID) (pbs.AllocationResult, error) {
-	a := pbs.AllocationResult{JobID: id, Worker: "worker01", VNode: "k8s-worker01", K8sCPU: 4, Status: "allocated"}
+	a := pbs.AllocationResult{JobID: id, Worker: "worker01", VNode: "k8s-worker01", NCPUs: 4, Status: "allocated"}
 	if id == "2.fake" {
-		a.K8sCPU = m.next
+		a.NCPUs = m.next
 		if m.pending {
 			a.Status = "pending"
 		}

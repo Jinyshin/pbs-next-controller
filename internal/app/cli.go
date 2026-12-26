@@ -26,13 +26,13 @@ type Clients struct {
 
 const usage = `Usage: pbs-next-controller <command> [flags]
 
-  jobs submit      --name NAME --queue QUEUE --k8s-cpu N --sleep-seconds S --walltime-seconds S
+  jobs submit      --name NAME --queue QUEUE --ncpus N --sleep-seconds S --walltime-seconds S
   jobs get         --id FULL_JOB_ID
   jobs list
   jobs allocation  --id FULL_JOB_ID
   jobs delete      --id FULL_JOB_ID
   nodes list
-  nodes set-cpu    --vnode NAME --k8s-cpu TOTAL
+  nodes set-cpu    --vnode NAME --ncpus TOTAL
 `
 
 type command struct {
@@ -56,14 +56,14 @@ func parse(args []string, help io.Writer) (command, error) {
 	case "jobs submit":
 		flags.StringVar(&cmd.job.Name, "name", "", "PBS job name (required)")
 		flags.StringVar(&cmd.job.Queue, "queue", "", "PBS queue (required)")
-		flags.IntVar(&cmd.job.K8sCPU, "k8s-cpu", 0, "positive logical CPU request")
+		flags.IntVar(&cmd.job.NCPUs, "ncpus", 0, "positive logical CPU request")
 		flags.IntVar(&cmd.job.SleepSeconds, "sleep-seconds", 0, "positive placeholder duration in seconds")
 		flags.IntVar(&cmd.job.WalltimeSeconds, "walltime-seconds", 0, "positive PBS walltime in seconds")
 	case "jobs get", "jobs delete", "jobs allocation":
 		flags.StringVar(&id, "id", "", "full PBS job ID (required)")
 	case "nodes set-cpu":
 		flags.StringVar(&cmd.change.VNode, "vnode", "", "managed vnode (required)")
-		flags.IntVar(&cmd.change.K8sCPU, "k8s-cpu", -1, "nonnegative logical CPU total (required)")
+		flags.IntVar(&cmd.change.NCPUs, "ncpus", -1, "nonnegative logical CPU total (required)")
 	case "jobs list", "nodes list":
 	default:
 		return cmd, fmt.Errorf("unknown command %q", cmd.name)
@@ -86,8 +86,8 @@ func parse(args []string, help io.Writer) (command, error) {
 		cmd.id = pbs.JobID(id)
 		return cmd, cmd.id.Validate()
 	case "nodes set-cpu":
-		if cmd.change.VNode == "" || cmd.change.K8sCPU < 0 {
-			return cmd, errors.New("--vnode and nonnegative --k8s-cpu are required")
+		if cmd.change.VNode == "" || cmd.change.NCPUs < 0 {
+			return cmd, errors.New("--vnode and nonnegative --ncpus are required")
 		}
 	}
 	return cmd, nil

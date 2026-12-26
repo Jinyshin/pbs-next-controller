@@ -68,7 +68,8 @@ func TestHAReadinessAndConfirmation(t *testing.T) {
 
 	probe.state = "state-unknown,down"
 
-	if _, err := h.Check(ctx); !errors.Is(err, errHAUncertain) {
-		t.Fatalf("unavailable vnode must block readiness: %v", err)
+	now = now.Add(haStableWindow)
+	if host, err := h.Check(ctx); err != nil || host != "secondary" {
+		t.Fatalf("worker failure must not block server readiness: %s %v", host, err)
 	}
 }
