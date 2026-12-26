@@ -21,7 +21,9 @@ func TestRequestedCPU(t *testing.T) {
 		{"limit_exceeds_request", "2", "8", 0, true},
 		{"missing_limit", "2", "", 0, true},
 		{"missing_request", "", "2", 0, true},
-		{"fractional_cpu", "500m", "500m", 0, true},
+		{"fractional_cpu", "500m", "500m", 1, false},
+		{"fractional_1500m", "1500m", "1500m", 2, false},
+		{"fractional_2100m", "2100m", "2100m", 3, false},
 		{"zero_cpu", "0", "0", 0, true},
 	}
 

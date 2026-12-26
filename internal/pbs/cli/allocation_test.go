@@ -46,14 +46,14 @@ func scripted(t *testing.T, calls ...call) *Client {
 
 func TestAllocation(t *testing.T) {
 	const full pbs.JobID = "10.pbs-next-master"
-	raw := "(k8s-worker02:k8s_cpu=6:mem=1gb:ncpus=1)"
+	raw := "(k8s-worker02:mem=1gb:ncpus=6)"
 	for _, tc := range []struct{ state, exec, status string }{
 		{"R", raw, "allocated"}, {"Q", raw, "pending"}, {"H", "", "pending"}, {"W", "", "pending"},
 		{"R", "", "pending"}, {"E", raw, "releasing"}, {"F", raw, "inactive"}, {"S", raw, ""},
-		{"R", "(k8s-worker02:ncpus=1)+(" + raw + ")", ""}, {"R", "(k8s-worker02:ncpus=1+k8s-worker02:k8s_cpu=6)", ""},
-		{"R", "(unknown:k8s_cpu=6:ncpus=1)", ""}, {"R", "(k8s-worker02:ncpus=2:ncpus=1:k8s_cpu=6)", ""},
-		{"R", "(k8s-worker02:ncpus=1)", ""}, {"R", "(k8s-worker02:ncpus=1:k8s_cpu=0)", ""},
-		{"R", "(k8s-worker02:ncpus=1:k8s_cpu=1.5)", ""}, {"R", "malformed", ""},
+		{"R", "(k8s-worker02:ncpus=1)+(" + raw + ")", ""}, {"R", "(k8s-worker02:ncpus=1+k8s-worker02:ncpus=6)", ""},
+		{"R", "(unknown:ncpus=6)", ""}, {"R", "(k8s-worker02:ncpus=2:ncpus=6)", ""},
+		{"R", "(k8s-worker02:mem=1gb)", ""}, {"R", "(k8s-worker02:ncpus=0)", ""},
+		{"R", "(k8s-worker02:ncpus=1.5)", ""}, {"R", "malformed", ""},
 	} {
 		t.Run(tc.state+tc.exec, func(t *testing.T) {
 			job := map[string]string{"job_state": tc.state, "exec_host": "pbs-next-master/0"}
@@ -70,7 +70,7 @@ func TestAllocation(t *testing.T) {
 				t.Fatalf("lost id/state: %+v", got)
 			}
 			if tc.status == "allocated" {
-				if got.NCPUs != 1 || got.K8sCPU != 6 || got.Worker != "worker02" || got.VNode != "k8s-worker02" || got.RawExecVNode != raw {
+				if got.NCPUs != 6 || got.Worker != "worker02" || got.VNode != "k8s-worker02" || got.RawExecVNode != raw {
 					t.Fatal(got)
 				}
 			} else if got.VNode != "" || got.Worker != "" || got.RawExecVNode != "" {

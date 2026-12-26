@@ -20,10 +20,10 @@ func (id JobID) Validate() error {
 const WorkloadK8s = "k8s"
 
 type JobRequest struct {
-	WorkloadType                          string
-	Name, Queue                           string
-	K8sCPU, SleepSeconds, WalltimeSeconds int
-	HoldUntilReleased                     bool
+	WorkloadType                         string
+	Name, Queue                          string
+	NCPUs, SleepSeconds, WalltimeSeconds int
+	HoldUntilReleased                    bool
 }
 
 func (r JobRequest) Validate() error {
@@ -33,8 +33,8 @@ func (r JobRequest) Validate() error {
 	if r.WorkloadType != "" && r.WorkloadType != WorkloadK8s {
 		return errors.New("invalid placeholder workload type")
 	}
-	if r.K8sCPU <= 0 {
-		return errors.New("k8s-cpu must be positive")
+	if r.NCPUs <= 0 {
+		return errors.New("ncpus must be positive")
 	}
 
 	if r.HoldUntilReleased {
@@ -76,17 +76,17 @@ type AllocationResult struct {
 	VNode         string `json:"vnode,omitempty"`
 	Worker        string `json:"worker,omitempty"`
 	NCPUs         int    `json:"ncpus,omitempty"`
-	K8sCPU        int    `json:"k8sCpu,omitempty"`
-	RawExecVNode  string `json:"rawExecVNode,omitempty"`
+
+	RawExecVNode string `json:"rawExecVNode,omitempty"`
 }
 
 type VNode struct {
-	Name            string `json:"name"`
-	Worker          string `json:"worker"`
-	Mom             string `json:"mom"`
-	State           string `json:"state"`
-	AvailableK8sCPU int    `json:"availableK8sCpu"`
-	AssignedK8sCPU  int    `json:"assignedK8sCpu"`
+	Name           string `json:"name"`
+	Worker         string `json:"worker"`
+	Mom            string `json:"mom"`
+	State          string `json:"state"`
+	AvailableNCPUs int    `json:"availableNcpus"`
+	AssignedNCPUs  int    `json:"assignedNcpus"`
 }
 
 // IsOffline also handles combined PBS states such as "offline,job-busy".
@@ -100,8 +100,18 @@ func (v VNode) IsOffline() bool {
 }
 
 type NodeUpdate struct {
-	// Only live resource sync may reduce capacity below assigned against a verified snapshot.
-	Expected *VNode `json:"-"`
-	VNode    string
-	K8sCPU   int
+	VNode string
+	NCPUs int
+}
+
+// IsHealthy reports whether an existing allocation can be used.
+func (v VNode) IsHealthy() bool {
+	for _, state := range strings.Split(v.State, ",") {
+		switch strings.TrimSpace(strings.ToLower(state)) {
+		case "free", "job-busy", "job-exclusive", "resv-exclusive", "sharing", "busy":
+		default:
+			return false
+		}
+	}
+	return true
 }

@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
+	"os"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -24,6 +25,7 @@ type Client struct {
 	endpoint        string
 	resolveEndpoint func(context.Context) (string, error)
 	token           string
+	tokenFile       string
 	http            *http.Client
 }
 
@@ -61,6 +63,39 @@ func newClient(endpoint, token string, caPEM []byte, timeout time.Duration, tlsS
 	}}, nil
 }
 
+// SetTokenFile must be called before the client is used concurrently.
+func (c *Client) SetTokenFile(path string) error {
+	if path == "" {
+		return errors.New("empty PBS token file path")
+	}
+	if _, err := readTokenFile(path); err != nil {
+		return err
+	}
+	c.tokenFile = path
+	return nil
+}
+
+func readTokenFile(path string) (string, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return "", fmt.Errorf("read PBS token file: %w", err)
+	}
+
+	token := strings.TrimSpace(string(raw))
+	if token == "" || strings.ContainsAny(token, " \r\n\t") {
+		return "", errors.New("invalid PBS token file")
+	}
+
+	return token, nil
+}
+
+func (c *Client) currentToken() (string, error) {
+	if c.tokenFile == "" {
+		return c.token, nil
+	}
+	return readTokenFile(c.tokenFile)
+}
+
 type envelope struct {
 	Data   json.RawMessage
 	Errors []struct {
@@ -88,7 +123,11 @@ func (c *Client) Execute(ctx context.Context, operationName, query string, varia
 		return fmt.Errorf("%s build request: %w", operationName, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	token, err := c.currentToken()
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
 	mutation := operationName == "SubmitJob" || operationName == "DeleteJob"
 	var sent atomic.Bool
 	if mutation {
@@ -138,7 +177,7 @@ func (c *Client) Execute(ctx context.Context, operationName, query string, varia
 		var msgs []string
 		var denied, deleteExecutionError bool
 		for _, e := range out.Errors {
-			msgs = append(msgs, strings.ReplaceAll(e.Message, c.token, "[redacted]"))
+			msgs = append(msgs, strings.ReplaceAll(e.Message, token, "[redacted]"))
 			authError := e.Extensions.Code == "UNAUTHENTICATED" || e.Extensions.Code == "FORBIDDEN"
 			denied = denied || authError
 			// A result-field error can propagate to data:null after PBS accepted the delete.

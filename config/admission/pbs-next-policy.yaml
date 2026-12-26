@@ -6,11 +6,6 @@ spec:
   failurePolicy: Fail
 
   matchConstraints:
-    namespaceSelector:
-      matchExpressions:
-        - key: kubernetes.io/metadata.name
-          operator: In
-          values: ["pbs-next", "pbs-next-user"]
     resourceRules:
       - apiGroups: [""]
         apiVersions: ["v1"]
@@ -18,6 +13,10 @@ spec:
         resources: ["pods"]
 
   matchConditions:
+    - name: pbs-next-namespace
+      expression: >-
+        request.namespace == 'pbs-next' ||
+        request.namespace.startsWith('pbs-next-')
     - name: exclude-controller
       expression: >-
         request.userInfo.username !=

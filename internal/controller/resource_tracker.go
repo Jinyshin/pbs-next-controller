@@ -18,7 +18,6 @@ type syncMode int
 const (
 	preview syncMode = iota
 	applyIdle
-	applyLive
 )
 
 func TrackResources(
@@ -34,10 +33,10 @@ func TrackResources(
 	if apply {
 		mode = applyIdle
 	}
-	return (ResourceSync{Kube: kube, Admin: admin, Reader: reader}).track(ctx, mode, "")
+	return (ResourceSync{Kube: kube, Admin: admin, Reader: reader}).track(ctx, mode)
 }
 
-func (s ResourceSync) track(ctx context.Context, mode syncMode, worker string) error {
+func (s ResourceSync) track(ctx context.Context, mode syncMode) error {
 	var active string
 	checkHA := func() error {
 		if s.HA == nil {
@@ -61,25 +60,6 @@ func (s ResourceSync) track(ctx context.Context, mode syncMode, worker string) e
 	if len(vnodes) == 0 {
 		return fmt.Errorf("no managed PBS vnodes")
 	}
-	if worker != "" {
-		var target *pbs.VNode
-		for i := range vnodes {
-			if vnodes[i].Worker != worker {
-				continue
-			}
-			if target != nil {
-				return fmt.Errorf("ambiguous vnode mapping for %s", worker)
-			}
-			target = &vnodes[i]
-		}
-		if target == nil {
-			return fmt.Errorf("no managed vnode for %s", worker)
-		}
-		if target.IsOffline() {
-			return fmt.Errorf("%w: %s", pbs.ErrVNodeOffline, target.Name)
-		}
-		vnodes = []pbs.VNode{*target}
-	}
 	// 모든 Namespace의 Pod 조회
 	pods, err := s.Kube.CoreV1().Pods("").
 		List(ctx, metav1.ListOptions{})
@@ -89,7 +69,7 @@ func (s ResourceSync) track(ctx context.Context, mode syncMode, worker string) e
 
 	if mode == applyIdle {
 		for _, vnode := range vnodes {
-			if vnode.AssignedK8sCPU != 0 {
+			if vnode.AssignedNCPUs != 0 {
 				return fmt.Errorf(
 					"refusing sync: active PBS allocation on %s",
 					vnode.Name)
@@ -119,10 +99,10 @@ func (s ResourceSync) track(ctx context.Context, mode syncMode, worker string) e
 
 	fmt.Printf("%-12s %10s %10s %10s %10s %10s %10s %10s\n",
 		"NODE", "ALLOC(m)", "NORMAL(m)", "MANAGED(m)",
-		"PBS_TOTAL", "PBS_USED", "TARGET", "FREE")
+		"PBS_TOTAL", "PBS_USED", "K8S_CAP", "PBS_FREE")
 
 	for _, vnode := range vnodes {
-		if vnode.IsOffline() {
+		if !vnode.IsHealthy() {
 			fmt.Printf("[SYNC] Skipping offline vnode %s\n", vnode.Name)
 			continue
 		}
@@ -154,7 +134,7 @@ func (s ResourceSync) track(ctx context.Context, mode syncMode, worker string) e
 			target = 0
 		}
 
-		free := max(0, target-vnode.AssignedK8sCPU)
+		free := max(0, vnode.AvailableNCPUs-vnode.AssignedNCPUs)
 
 		fmt.Printf(
 			"%-12s %10d %10d %10d %10d %10d %10d %10d\n",
@@ -162,21 +142,18 @@ func (s ResourceSync) track(ctx context.Context, mode syncMode, worker string) e
 			allocatable,
 			normalCPU,
 			managedCPU,
-			vnode.AvailableK8sCPU,
-			vnode.AssignedK8sCPU,
+			vnode.AvailableNCPUs,
+			vnode.AssignedNCPUs,
 			target,
 			free,
 		)
 
-		if target != vnode.AvailableK8sCPU {
-			change := pbs.NodeUpdate{VNode: vnode.Name, K8sCPU: target}
-			if mode == applyLive && ready && allocatable > 0 {
-				change.Expected = &vnode
-			}
+		if target != vnode.AvailableNCPUs {
+			change := pbs.NodeUpdate{VNode: vnode.Name, NCPUs: target}
 			changes = append(changes, change)
 		}
 
-		if target < vnode.AssignedK8sCPU {
+		if target < vnode.AssignedNCPUs {
 			fmt.Printf(
 				"WARNING: %s target below PBS assigned CPU\n",
 				node.Name,
@@ -192,7 +169,7 @@ func (s ResourceSync) track(ctx context.Context, mode syncMode, worker string) e
 			return errors.Join(failures, err)
 		}
 		result, err := s.Admin.UpdateNode(ctx, change)
-		if worker == "" && errors.Is(err, pbs.ErrVNodeOffline) {
+		if errors.Is(err, pbs.ErrVNodeOffline) {
 			fmt.Printf("[SYNC] Skipping newly offline vnode %s\n", change.VNode)
 			continue
 		}
@@ -201,9 +178,9 @@ func (s ResourceSync) track(ctx context.Context, mode syncMode, worker string) e
 			continue
 		}
 		fmt.Printf(
-			"[SYNC] %s k8s_cpu=%d\n",
+			"[SYNC] %s ncpus=%d\n",
 			result.Name,
-			result.AvailableK8sCPU,
+			result.AvailableNCPUs,
 		)
 	}
 	return errors.Join(failures, checkHA())
@@ -215,7 +192,7 @@ func (s ResourceSync) requests(ctx context.Context, vnode pbs.VNode, pods []*cor
 		requests := resourcehelper.PodRequests(pod, resourcehelper.PodResourcesOptions{UseStatusResources: true})
 		cpu := requests.Cpu().MilliValue()
 		id := pbs.JobID(pod.Annotations[JobIDKey])
-		if (pod.Namespace != Namespace && pod.Namespace != UserNamespace) ||
+		if !isPBSNamespace(pod.Namespace) ||
 			(pod.Labels[Managed] != "true" && pod.Annotations[IntentKey] == "" && id == "") {
 			normal += cpu
 			continue
@@ -229,12 +206,12 @@ func (s ResourceSync) requests(ctx context.Context, vnode pbs.VNode, pods []*cor
 			return 0, 0, fmt.Errorf("allocation %s: %w", id, err)
 		}
 		if allocation.JobID != id || allocation.Status != "allocated" || allocation.Worker != vnode.Worker ||
-			allocation.VNode != vnode.Name || int64(allocation.K8sCPU)*1000 != cpu {
+			allocation.VNode != vnode.Name || int64(allocation.NCPUs) != (cpu+999)/1000 {
 			return 0, 0, fmt.Errorf("inconsistent PBS allocation %s", id)
 		}
 		managed += cpu
 	}
-	if managed > int64(vnode.AssignedK8sCPU)*1000 {
+	if managed > int64(vnode.AssignedNCPUs)*1000 {
 		return 0, 0, fmt.Errorf("managed requests exceed PBS assignment")
 	}
 	return normal, managed, nil

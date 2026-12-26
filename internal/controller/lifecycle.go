@@ -139,7 +139,7 @@ func (r *PodReconciler) releaseAllocation(
 	if !r.validWorkload(pod, allocation) {
 		return ctrl.Result{}, fmt.Errorf("cannot confirm placeholder before deleting %s", id)
 	}
-	_, err = r.Jobs.DeleteJob(ctx, id)
+	_, err = r.tenantFor(pod.Namespace).Jobs.DeleteJob(ctx, id)
 
 	if err != nil && !errors.Is(err, pbs.ErrNotFound) {
 		return ctrl.Result{}, err

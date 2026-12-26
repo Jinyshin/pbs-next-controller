@@ -26,7 +26,7 @@ func (r *PodReconciler) projectedCPUMilli(ctx context.Context, worker string, in
 			continue
 		}
 		target := p.Spec.NodeName
-		if target == "" && (p.Namespace == Namespace || p.Namespace == UserNamespace) && p.Labels[Managed] == "true" && !hasGate(p) {
+		if target == "" && isPBSNamespace(p.Namespace) && p.Labels[Managed] == "true" && !hasGate(p) {
 			target = p.Annotations[WorkerKey]
 		}
 		if target == worker {

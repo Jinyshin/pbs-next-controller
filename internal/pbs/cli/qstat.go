@@ -63,7 +63,7 @@ func (c *Client) GetAllocation(ctx context.Context, id pbs.JobID) (pbs.Allocatio
 			result.Status = "pending"
 			break
 		}
-		vnode, ncpu, cpu, err := parseExecVNode(job.ExecVNode)
+		vnode, cpu, err := parseExecVNode(job.ExecVNode)
 		if err != nil {
 			return pbs.AllocationResult{}, fmt.Errorf("%w: qstat job %s: %v", pbs.ErrProtocol, id, err)
 		}
@@ -74,20 +74,11 @@ func (c *Client) GetAllocation(ctx context.Context, id pbs.JobID) (pbs.Allocatio
 		result.Status = "allocated"
 		result.RawExecVNode = job.ExecVNode
 		result.VNode, result.Worker = vnode, worker
-		result.NCPUs, result.K8sCPU = ncpu, cpu
+		result.NCPUs = cpu
 	default:
 		return pbs.AllocationResult{}, fmt.Errorf("%w: unsupported job_state %q for %s", pbs.ErrProtocol, job.State, id)
 	}
 	return result, nil
-}
-
-// RerunJob never forces or retries a request: PBS may have acted before a timeout.
-func (c *Client) RerunJob(ctx context.Context, id pbs.JobID) error {
-	if err := id.Validate(); err != nil {
-		return err
-	}
-	_, err := c.command(ctx, "qrerun", string(id))
-	return err
 }
 
 // Controller submissions always request one explicit chunk. Queue defaults

@@ -2,7 +2,6 @@ package controller
 
 import (
 	"context"
-	"fmt"
 	"log"
 	"sync"
 	"time"
@@ -20,21 +19,9 @@ type ResourceSync struct {
 }
 
 func (s ResourceSync) Sync(ctx context.Context) error {
-	return s.syncLive(ctx, "")
-}
-
-// SyncWorker limits recovery writes to a single managed worker.
-func (s ResourceSync) SyncWorker(ctx context.Context, worker string) error {
-	if worker == "" {
-		return fmt.Errorf("missing recovery worker")
-	}
-	return s.syncLive(ctx, worker)
-}
-
-func (s ResourceSync) syncLive(ctx context.Context, worker string) error {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	return s.track(ctx, applyLive, worker)
+	return s.track(ctx, preview)
 }
 
 func (s ResourceSync) Run(

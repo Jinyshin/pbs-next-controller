@@ -5,6 +5,7 @@ import (
 	"flag"
 	"log"
 	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"time"
@@ -43,8 +44,8 @@ func main() {
 	interval := flag.Duration(
 		"resource-sync-interval",
 		0,
-		"Resource sync interval; 0 disables periodic and pre-submit sync")
-	owner := flag.String("placeholder-owner", "pbsworks", "Expected PBS placeholder owner for workload validation and automatic rerun. An empty value disables automatic rerun and is invalid when PBS_WORKLOAD_TYPE_ENABLED is true.")
+		"Read-only resource inventory interval; 0 disables inventory")
+	owner := flag.String("placeholder-owner", "pbsworks", "Expected PBS placeholder owner for workload validation.")
 	flag.Parse()
 	var workloadEnabled bool
 	if raw, ok := os.LookupEnv("PBS_WORKLOAD_TYPE_ENABLED"); ok {
@@ -110,6 +111,56 @@ func main() {
 		log.Fatal(err)
 	}
 
+	if err := jobs.SetTokenFile(os.Getenv("PBS_TOKEN_FILE")); err != nil {
+		log.Fatal(err)
+	}
+
+	tokens, err := config.LoadTenantTokens()
+	if err != nil {
+		log.Fatal(err)
+	}
+
+	if len(tokens) > 0 && !workloadEnabled {
+		log.Fatal("tenant mode requires workload identity validation")
+	}
+
+	tenants := make(map[string]controller.Tenant)
+	namespaces := map[string]cache.Config{
+		controller.Namespace:     {},
+		controller.UserNamespace: {},
+	}
+
+	for user, token := range tokens {
+		namespace := "pbs-next-" + user
+
+		tenantJobs, err := graphql.NewFailoverClient(
+			cfg.Endpoint,
+			cfg.SecondaryEndpoint,
+			token,
+			cfg.CA,
+			15*time.Second,
+			local,
+			cfg.TLSServerName,
+		)
+		if err != nil {
+			log.Fatalf("initialize PBS client for %s: %v", user, err)
+		}
+
+		if err := tenantJobs.SetTokenFile(
+			filepath.Join(config.TenantDir, user+".jwt"),
+		); err != nil {
+			log.Fatalf("configure PBS token file for %s: %v", user, err)
+		}
+
+		tenants[namespace] = controller.Tenant{
+			Owner: user,
+			Jobs:  tenantJobs,
+		}
+
+		namespaces[namespace] = cache.Config{}
+		log.Printf("Registered tenant: namespace=%s owner=%s", namespace, user)
+	}
+
 	// Kubernetes Controller Manager
 	mgr, err := ctrl.NewManager(kubeConfig, ctrl.Options{
 		Scheme:                        scheme,
@@ -122,10 +173,7 @@ func main() {
 		RenewDeadline:                 &renewDeadline,
 		RetryPeriod:                   &retryPeriod,
 		Cache: cache.Options{
-			DefaultNamespaces: map[string]cache.Config{
-				controller.Namespace:     {},
-				controller.UserNamespace: {},
-			},
+			DefaultNamespaces: namespaces,
 		},
 		Metrics: metricsserver.Options{
 			BindAddress: "0",
@@ -138,11 +186,13 @@ func main() {
 	reconciler := &controller.PodReconciler{
 		WorkloadTypeEnabled: workloadEnabled,
 		PlaceholderOwner:    *owner,
+		Tenants:             tenants,
 		SyncLock:            &syncLock,
 		Client:              mgr.GetClient(),
 		Reader:              mgr.GetAPIReader(),
 		Jobs:                jobs,
 		Allocation:          local,
+		VNodes:              local,
 	}
 
 	if cfg.SecondaryEndpoint != "" {
@@ -160,11 +210,6 @@ func main() {
 		}
 
 		resources := controller.ResourceSync{Kube: kube, Admin: local, Reader: local, HA: reconciler.HA}
-		reconciler.SyncResources = resources.Sync
-		if *owner != "" {
-			reconciler.SyncWorker = resources.SyncWorker
-			reconciler.Rerun = local
-		}
 		err = mgr.Add(leaderOnly(
 			func(ctx context.Context) error {
 				return resources.Run(ctx, &syncLock, *interval)

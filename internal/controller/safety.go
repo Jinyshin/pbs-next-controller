@@ -50,7 +50,7 @@ func (r *PodReconciler) checkActiveAllocation(
 	}
 	if allocation.Status != "allocated" ||
 		allocation.JobID != id ||
-		allocation.K8sCPU != cpu ||
+		allocation.NCPUs != cpu ||
 		allocation.Worker != worker {
 		return fmt.Errorf("%w: job %s", errAllocationLost, id)
 	}
@@ -104,14 +104,14 @@ func (r *PodReconciler) checkActiveAllocation(
 	return nil
 }
 
-// An empty worker requires cluster-wide verification for submission and Gate release.
+// Submission checks ambiguous allocations; Gate release checks the target worker.
 func (r *PodReconciler) checkActiveAllocations(
 	ctx context.Context, worker string,
 ) error {
 
 	pods := &corev1.PodList{}
 
-	for _, namespace := range []string{Namespace, UserNamespace} {
+	for _, namespace := range r.managedNamespaces() {
 		namespacePods := &corev1.PodList{}
 
 		if err := r.Reader.List(
@@ -131,8 +131,11 @@ func (r *PodReconciler) checkActiveAllocations(
 
 		// Skip only allocations clearly attributed to a different worker.
 		// Missing or conflicting placement metadata still requires verification.
-		if assigned := pod.Annotations[WorkerKey]; worker != "" && assigned != "" &&
-			assigned != worker && (pod.Spec.NodeName == "" || pod.Spec.NodeName == assigned) {
+		if assigned := pod.Annotations[WorkerKey]; assigned != "" &&
+			(worker == "" || assigned != worker) &&
+			pod.Annotations[IntentKey] == string(pod.UID) &&
+			pbs.JobID(pod.Annotations[JobIDKey]).Validate() == nil &&
+			(pod.Spec.NodeName == "" || pod.Spec.NodeName == assigned) {
 			continue
 		}
 

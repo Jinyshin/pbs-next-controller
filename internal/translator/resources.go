@@ -33,9 +33,9 @@ func RequestedCPU(pod *corev1.Pod) (int, error) {
 
 		milliCPU := cpu.MilliValue()
 
-		if milliCPU <= 0 || milliCPU%1000 != 0 {
+		if milliCPU <= 0 {
 			return 0, fmt.Errorf(
-				"container %s requires positive integer CPU",
+				"container %s requires positive CPU",
 				container.Name,
 			)
 		}
@@ -62,5 +62,5 @@ func RequestedCPU(pod *corev1.Pod) (int, error) {
 		return 0, fmt.Errorf("invalid CPU request")
 	}
 
-	return int(total / 1000), nil
+	return int((total + 999) / 1000), nil
 }

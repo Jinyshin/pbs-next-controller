@@ -10,7 +10,7 @@ func TestHoldUntilReleased(t *testing.T) {
 	req := pbs.JobRequest{
 		Name:              "hold-test",
 		Queue:             "workq",
-		K8sCPU:            2,
+		NCPUs:             2,
 		HoldUntilReleased: true,
 	}
 
@@ -47,7 +47,7 @@ func TestHoldRejectsFiniteSleep(t *testing.T) {
 	req := pbs.JobRequest{
 		Name:              "invalid-hold",
 		Queue:             "workq",
-		K8sCPU:            2,
+		NCPUs:             2,
 		SleepSeconds:      3600,
 		HoldUntilReleased: true,
 	}
@@ -58,7 +58,7 @@ func TestHoldRejectsFiniteSleep(t *testing.T) {
 }
 
 func TestWorkloadResources(t *testing.T) {
-	req := pbs.JobRequest{Name: "pn-test", Queue: "workq", K8sCPU: 4, HoldUntilReleased: true}
+	req := pbs.JobRequest{Name: "pn-test", Queue: "workq", NCPUs: 4, HoldUntilReleased: true}
 	for i, kind := range []string{"", pbs.WorkloadK8s} {
 		req.WorkloadType = kind
 		if err := req.Validate(); err != nil {
@@ -66,7 +66,10 @@ func TestWorkloadResources(t *testing.T) {
 		}
 		res := buildSubmitInput(req)["resourcesRequested"].(map[string]any)
 		custom := res["tasksResources"].([]map[string]any)[0]["customResources"].([]map[string]string)
-		if len(custom) != 1+i || custom[0]["name"] != "k8s_cpu" || custom[0]["value"] != "4" || (i == 1 && (custom[1]["name"] != "workload_type" || custom[1]["value"] != "k8s")) {
+		if res["tasksResources"].([]map[string]any)[0]["slots"] != 4 {
+			t.Fatal("expected ncpus=4")
+		}
+		if len(custom) != i || (i == 1 && (custom[0]["name"] != "workload_type" || custom[0]["value"] != "k8s")) {
 			t.Fatal(custom)
 		}
 	}

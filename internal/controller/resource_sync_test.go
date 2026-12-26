@@ -34,7 +34,7 @@ func syncPod(name, worker, cpu string) *corev1.Pod {
 		}}}}
 }
 
-func TestLiveSync(t *testing.T) {
+func TestInventoryPreservesCapacity(t *testing.T) {
 	for _, tc := range []struct {
 		name            string
 		total, assigned int
@@ -52,8 +52,8 @@ func TestLiveSync(t *testing.T) {
 			agent.Status.Phase = tc.phase
 			kube := fake.NewSimpleClientset(syncNode("worker01"), syncNode("worker02"), agent)
 			a := &trackerAdmin{nodes: []pbs.VNode{
-				{Name: "k8s-worker01", Worker: "worker01", State: "free", AvailableK8sCPU: tc.total, AssignedK8sCPU: tc.assigned},
-				{Name: "k8s-worker02", Worker: "worker02", State: "free", AvailableK8sCPU: 8, AssignedK8sCPU: 4},
+				{Name: "k8s-worker01", Worker: "worker01", State: "free", AvailableNCPUs: tc.total, AssignedNCPUs: tc.assigned},
+				{Name: "k8s-worker02", Worker: "worker02", State: "free", AvailableNCPUs: 8, AssignedNCPUs: 4},
 			}}
 			if tc.assigned == 6 {
 				pod := syncPod("managed", "worker01", "6")
@@ -68,13 +68,7 @@ func TestLiveSync(t *testing.T) {
 			if err := s.Sync(t.Context()); err != nil {
 				t.Fatal(err)
 			}
-			if tc.want < 0 {
-				if len(a.writes) != 0 {
-					t.Fatal(a.writes)
-				}
-				return
-			}
-			if len(a.writes) != 1 || a.writes[0].VNode != "k8s-worker01" || a.writes[0].K8sCPU != tc.want {
+			if len(a.writes) != 0 {
 				t.Fatal(a.writes)
 			}
 		})
@@ -88,34 +82,12 @@ func TestLiveSyncIsolatesUncertainWorker(t *testing.T) {
 	pod.Annotations = map[string]string{IntentKey: string(pod.UID), WorkerKey: "worker01", JobIDKey: "2.fake"}
 	kube := fake.NewSimpleClientset(syncNode("worker01"), syncNode("worker02"), pod)
 	a := &trackerAdmin{nodes: []pbs.VNode{
-		{Name: "k8s-worker01", Worker: "worker01", State: "free", AvailableK8sCPU: 3, AssignedK8sCPU: 4},
-		{Name: "k8s-worker02", Worker: "worker02", State: "free", AvailableK8sCPU: 7},
+		{Name: "k8s-worker01", Worker: "worker01", State: "free", AvailableNCPUs: 3, AssignedNCPUs: 4},
+		{Name: "k8s-worker02", Worker: "worker02", State: "free", AvailableNCPUs: 7},
 	}}
 	s := ResourceSync{Kube: kube, Admin: a, Reader: gateAllocationReader{next: 4, pending: true}}
-	if err := s.Sync(t.Context()); err == nil || len(a.writes) != 1 || a.writes[0].VNode != "k8s-worker02" {
+	if err := s.Sync(t.Context()); err == nil || len(a.writes) != 0 {
 		t.Fatalf("%v %v", err, a.writes)
-	}
-}
-
-func TestLiveSyncBeforeSubmit(t *testing.T) {
-	p := syncPod("new", "", "2")
-	p.Namespace = Namespace
-	p.Labels = map[string]string{Managed: "true"}
-	p.Spec.SchedulingGates = []corev1.PodSchedulingGate{{Name: GateName}}
-	c := ctrlfake.NewClientBuilder().WithObjects(p).Build()
-	calls := 0
-	r := PodReconciler{Client: c, Reader: c, SyncResources: func(context.Context) error { calls++; return errors.New("uncertain") }}
-	key := client.ObjectKeyFromObject(p)
-	got, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key})
-	if err != nil || got.RequeueAfter == 0 || calls != 1 {
-		t.Fatalf("result=%v err=%v calls=%d", got, err, calls)
-	}
-	var saved corev1.Pod
-	if err := c.Get(t.Context(), key, &saved); err != nil {
-		t.Fatal(err)
-	}
-	if saved.Annotations[IntentKey] != "" || len(saved.Finalizers) > 0 || !hasGate(&saved) {
-		t.Fatal(saved.ObjectMeta)
 	}
 }
 
@@ -126,7 +98,7 @@ func TestLiveSyncHAChange(t *testing.T) {
 	h.now = func() time.Time { return now }
 	_, _ = h.Check(t.Context())
 	now = now.Add(haStableWindow)
-	a := &trackerAdmin{nodes: []pbs.VNode{{Name: "k8s-worker01", Worker: "worker01", State: "free", AvailableK8sCPU: 7}}}
+	a := &trackerAdmin{nodes: []pbs.VNode{{Name: "k8s-worker01", Worker: "worker01", State: "free", AvailableNCPUs: 7}}}
 	s := ResourceSync{Kube: fake.NewSimpleClientset(syncNode("worker01")), Admin: a, HA: h}
 	probe.host = "secondary"
 	if err := s.Sync(t.Context()); !errors.Is(err, errHAUncertain) || len(a.writes) != 0 {
@@ -142,14 +114,14 @@ func (a *failingSyncAdmin) UpdateNode(ctx context.Context, c pbs.NodeUpdate) (pb
 	}
 	return a.trackerAdmin.UpdateNode(ctx, c)
 }
-func TestLiveSyncWriteFailure(t *testing.T) {
+func TestInventoryDoesNotRequireWritePermission(t *testing.T) {
 	a := &failingSyncAdmin{}
 	a.nodes = []pbs.VNode{
-		{Name: "k8s-worker01", Worker: "worker01", State: "free", AvailableK8sCPU: 8},
-		{Name: "k8s-worker02", Worker: "worker02", State: "free", AvailableK8sCPU: 8},
+		{Name: "k8s-worker01", Worker: "worker01", State: "free", AvailableNCPUs: 8},
+		{Name: "k8s-worker02", Worker: "worker02", State: "free", AvailableNCPUs: 8},
 	}
 	s := ResourceSync{Kube: fake.NewSimpleClientset(syncNode("worker01"), syncNode("worker02"), syncPod("one", "worker01", "250m"), syncPod("two", "worker02", "250m")), Admin: a}
-	if err := s.Sync(t.Context()); !errors.Is(err, pbs.ErrPermission) || len(a.writes) != 1 || a.writes[0].VNode != "k8s-worker02" {
+	if err := s.Sync(t.Context()); err != nil || len(a.writes) != 0 {
 		t.Fatalf("%v %v", err, a.writes)
 	}
 }
@@ -165,10 +137,10 @@ func (j *syncJobs) SubmitJob(_ context.Context, _ pbs.JobRequest) (pbs.JobID, er
 }
 
 func TestLiveSyncQueuesWhenFull(t *testing.T) {
-	a := &trackerAdmin{nodes: []pbs.VNode{{Name: "k8s-worker01", Worker: "worker01", State: "free", AvailableK8sCPU: 8, AssignedK8sCPU: 8}}}
+	a := &trackerAdmin{nodes: []pbs.VNode{{Name: "k8s-worker01", Worker: "worker01", State: "job-busy", AvailableNCPUs: 8, AssignedNCPUs: 8}}}
 	s := ResourceSync{Kube: fake.NewSimpleClientset(syncNode("worker01"), syncPod("agent", "worker01", "250m")), Admin: a}
 	assertSubmissionAfterSync(t, s)
-	if len(a.writes) != 1 || a.writes[0].K8sCPU != 7 {
+	if len(a.writes) != 0 {
 		t.Fatal(a.writes)
 	}
 }
@@ -178,22 +150,15 @@ func TestLiveSyncCordonWithAllocation(t *testing.T) {
 	node.Spec.Unschedulable = true
 	kube := fake.NewSimpleClientset(node, syncNode("worker02"), syncPod("agent", "worker01", "250m"))
 	a := &trackerAdmin{nodes: []pbs.VNode{
-		{Name: "k8s-worker01", Worker: "worker01", State: "free", AvailableK8sCPU: 8, AssignedK8sCPU: 4},
-		{Name: "k8s-worker02", Worker: "worker02", State: "free", AvailableK8sCPU: 8},
+		{Name: "k8s-worker01", Worker: "worker01", State: "free", AvailableNCPUs: 8, AssignedNCPUs: 4},
+		{Name: "k8s-worker02", Worker: "worker02", State: "free", AvailableNCPUs: 8},
 	}}
 	s := ResourceSync{Kube: kube, Admin: a}
 	assertSubmissionAfterSync(t, s)
-	if len(a.writes) != 1 {
+	if len(a.writes) != 0 {
 		t.Fatal(a.writes)
 	}
-	w := a.writes[0]
-	if w.VNode != a.nodes[0].Name || w.K8sCPU != 0 || w.Expected == nil || *w.Expected != a.nodes[0] {
-		t.Fatalf("cordon must carry the busy vnode snapshot: %+v", w)
-	}
 
-	// After the job finishes, uncordon must still account for the agent.
-	a.nodes[0].AvailableK8sCPU = 0
-	a.nodes[0].AssignedK8sCPU = 0
 	node.Spec.Unschedulable = false
 	if _, err := kube.CoreV1().Nodes().Update(t.Context(), node, metav1.UpdateOptions{}); err != nil {
 		t.Fatal(err)
@@ -201,7 +166,7 @@ func TestLiveSyncCordonWithAllocation(t *testing.T) {
 	if err := s.Sync(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if len(a.writes) != 2 || a.writes[1].VNode != w.VNode || a.writes[1].K8sCPU != 7 {
+	if len(a.writes) != 0 {
 		t.Fatal(a.writes)
 	}
 }
@@ -220,8 +185,11 @@ func assertSubmissionAfterSync(t *testing.T, s ResourceSync) {
 	}
 	scheme.AddKnownTypeWithName(allocationGVK, sub)
 	c := ctrlfake.NewClientBuilder().WithScheme(scheme).WithObjects(p).WithStatusSubresource(sub).Build()
+	if err := s.Sync(t.Context()); err != nil {
+		t.Fatal(err)
+	}
 	jobs := &syncJobs{}
-	r := PodReconciler{Client: c, Reader: c, Jobs: jobs, SyncResources: s.Sync, Allocation: gateAllocationReader{pending: true}}
+	r := PodReconciler{Client: c, Reader: c, Jobs: jobs, Allocation: gateAllocationReader{pending: true}}
 	key := client.ObjectKeyFromObject(p)
 	for i := 0; i < 2; i++ {
 		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key}); err != nil {
@@ -237,46 +205,8 @@ func assertSubmissionAfterSync(t *testing.T, s ResourceSync) {
 	}
 }
 
-func TestSyncWorkerScope(t *testing.T) {
-	for _, tc := range []struct {
-		name, worker   string
-		fail           bool
-		offlineOnWrite bool
-	}{
-		{"only worker02", "worker02", false, false},
-		{"target write failure", "worker01", true, false},
-		{"missing worker", "worker03", true, false},
-		{"empty scope", "", true, false},
-		{"offline before write", "worker02", true, true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			admin := &failingSyncAdmin{}
-			admin.nodes = []pbs.VNode{
-				{Name: "k8s-worker01", Worker: "worker01", State: "free", AvailableK8sCPU: 8},
-				{Name: "k8s-worker02", Worker: "worker02", State: "free", AvailableK8sCPU: 8, AssignedK8sCPU: 8},
-			}
-			if tc.offlineOnWrite {
-				admin.offlineOnWrite = "k8s-worker02"
-			}
-			kube := fake.NewSimpleClientset(syncNode("worker01"), syncNode("worker02"), syncPod("one", "worker01", "250m"), syncPod("two", "worker02", "250m"))
-			s := ResourceSync{Kube: kube, Admin: admin}
-			err := s.SyncWorker(t.Context(), tc.worker)
-			if (err != nil) != tc.fail {
-				t.Fatalf("unexpected result: %v", err)
-			}
-			if tc.worker == "worker02" {
-				if len(admin.writes) != 1 || admin.writes[0].VNode != "k8s-worker02" || admin.writes[0].K8sCPU != 7 {
-					t.Fatal(admin.writes)
-				}
-			} else if len(admin.writes) != 0 {
-				t.Fatal(admin.writes)
-			}
-		})
-	}
-}
-
-func TestRerunWorker02AfterWorker01WriteFailure(t *testing.T) {
-	x := newRerunFixture(t)
+func TestCPUConflictKeepsGateWithoutRerun(t *testing.T) {
+	x := newAllocationFixture(t)
 	x.f.job.Worker = "worker02"
 	x.f.job.VNode = "k8s-worker02"
 	agent := syncPod("two", "worker02", "250m")
@@ -286,22 +216,34 @@ func TestRerunWorker02AfterWorker01WriteFailure(t *testing.T) {
 	}
 	a := &failingSyncAdmin{}
 	a.nodes = []pbs.VNode{
-		{Name: "k8s-worker01", Worker: "worker01", State: "free", AvailableK8sCPU: 8},
-		{Name: "k8s-worker02", Worker: "worker02", State: "free", AvailableK8sCPU: 8, AssignedK8sCPU: 8},
+		{Name: "k8s-worker01", Worker: "worker01", State: "free", AvailableNCPUs: 8},
+		{Name: "k8s-worker02", Worker: "worker02", State: "free", AvailableNCPUs: 8, AssignedNCPUs: 8},
 	}
 	s := ResourceSync{Kube: fake.NewSimpleClientset(syncNode("worker01"), syncNode("worker02"), syncPod("one", "worker01", "250m"), agent), Admin: a}
-	x.r.SyncResources = s.Sync
-	x.r.SyncWorker = s.SyncWorker
-	if !errors.Is(s.Sync(t.Context()), pbs.ErrPermission) {
-		t.Fatal("expected worker01 to block global sync")
+
+	if err := s.Sync(t.Context()); err != nil {
+		t.Fatal(err)
 	}
-	a.writes = nil
-	x.tick(0, true)
-	if len(a.writes) != 1 || a.writes[0].VNode != "k8s-worker02" || a.writes[0].K8sCPU != 7 {
+
+	x.tick(true)
+
+	if len(a.writes) != 0 {
 		t.Fatal(a.writes)
 	}
-	a.nodes[1].AvailableK8sCPU = 7
-	x.expire()
-	x.tick(1, true)
-	x.tick(1, true)
+}
+
+func TestHAAllowsJobBusy(t *testing.T) {
+	probe := &fakeHAProbe{host: "primary", state: "job-busy"}
+	h := NewHAReadiness(probe)
+
+	now := time.Now()
+	h.now = func() time.Time { return now }
+
+	_, _ = h.Check(t.Context())
+	now = now.Add(haStableWindow)
+
+	host, err := h.Check(t.Context())
+	if err != nil || host != "primary" {
+		t.Fatalf("job-busy is not an HA failure: %s %v", host, err)
+	}
 }

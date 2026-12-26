@@ -23,7 +23,7 @@ spec:
       message: "Direct assignment to PBS workers is forbidden"
 
     - expression: >-
-        (request.namespace == 'pbs-next-user' &&
+        (request.namespace.startsWith('pbs-next-') &&
         request.userInfo.username ==
         'system:serviceaccount:pbs-next:pbs-next-controller') ||
         !has(object.spec.tolerations) ||
@@ -33,7 +33,7 @@ spec:
         has(t.operator) && t.operator == 'Exists' &&
         (!has(t.effect) || t.effect == '' ||
         t.effect == 'NoSchedule'))) ||
-        (request.namespace == 'pbs-next-user' &&
+        (request.namespace.startsWith('pbs-next-') &&
         request.operation == 'UPDATE' &&
         has(oldObject.spec.tolerations) &&
         oldObject.spec.tolerations.exists(o, o == t)))

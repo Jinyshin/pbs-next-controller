@@ -15,13 +15,13 @@ import (
 )
 
 func exampleRequest() pbs.JobRequest {
-	return pbs.JobRequest{Name: "pbs-next-demo", Queue: "workq", K8sCPU: 6, SleepSeconds: 900, WalltimeSeconds: 1200}
+	return pbs.JobRequest{Name: "pbs-next-demo", Queue: "workq", NCPUs: 6, SleepSeconds: 900, WalltimeSeconds: 1200}
 }
 
 func TestSubmitUsesBoundVariables(t *testing.T) {
 	req := exampleRequest()
 	req.Name = "test \"quoted\""
-	const wantJSON = `{"input":{"name":"test \"quoted\"","queue":{"name":"workq"},"remoteCommand":"/bin/sleep","commandArgs":["900"],"resourcesRequested":{"taskCount":{"min":1,"max":1},"jobPlacement":5,"tasksResources":[{"index":"0","slots":1,"customResources":[{"name":"k8s_cpu","value":"6"}]}],"jobResources":{"index":"","wallClockTime":1200}}}}`
+	const wantJSON = `{"input":{"name":"test \"quoted\"","queue":{"name":"workq"},"remoteCommand":"/bin/sleep","commandArgs":["900"],"resourcesRequested":{"taskCount":{"min":1,"max":1},"jobPlacement":5,"tasksResources":[{"index":"0","slots":6,"customResources":[]}],"jobResources":{"index":"","wallClockTime":1200}}}}`
 	c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
 		wire := readRequest(t, r)
 		var want map[string]any

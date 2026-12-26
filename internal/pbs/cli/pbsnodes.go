@@ -11,30 +11,73 @@ import (
 	"pbs-next-controller/internal/pbs"
 )
 
-func (c *Client) ListNodes(ctx context.Context) ([]pbs.VNode, error) {
+func (c *Client) readNodes(ctx context.Context) (map[string]json.RawMessage, error) {
 	out, err := c.command(ctx, "pbsnodes", "-av", "-F", "json")
 	if err != nil {
 		return nil, err
 	}
+
 	var response struct {
 		Nodes map[string]json.RawMessage `json:"nodes"`
 	}
-	if err = json.Unmarshal(out, &response); err != nil {
+
+	if err := json.Unmarshal(out, &response); err != nil {
 		return nil, fmt.Errorf("%w: pbsnodes JSON: %v", pbs.ErrProtocol, err)
 	}
+
+	return response.Nodes, nil
+}
+
+func (c *Client) GetVNode(ctx context.Context, name string) (pbs.VNode, error) {
+	worker, ok := c.workers[name]
+	if !ok {
+		return pbs.VNode{}, fmt.Errorf("unmanaged vnode %q", name)
+	}
+
+	nodes, err := c.readNodes(ctx)
+	if err != nil {
+		return pbs.VNode{}, err
+	}
+
+	raw, ok := nodes[name]
+	if !ok {
+		return pbs.VNode{}, fmt.Errorf("%w: missing vnode %q", pbs.ErrProtocol, name)
+	}
+
+	node, err := parseNode(name, worker, raw)
+	if err != nil {
+		return pbs.VNode{}, fmt.Errorf("%w: vnode %q: %v", pbs.ErrProtocol, name, err)
+	}
+
+	return node, nil
+}
+
+func (c *Client) ListNodes(ctx context.Context) ([]pbs.VNode, error) {
+	rawNodes, err := c.readNodes(ctx)
+	if err != nil {
+		return nil, err
+	}
+
 	nodes := make([]pbs.VNode, 0, len(c.workers))
+
 	for name, worker := range c.workers {
-		raw, ok := response.Nodes[name]
+		raw, ok := rawNodes[name]
 		if !ok {
-			return nil, fmt.Errorf("%w: pbsnodes response missing managed vnode %q", pbs.ErrProtocol, name)
+			return nil, fmt.Errorf("%w: missing managed vnode %q", pbs.ErrProtocol, name)
 		}
+
 		node, err := parseNode(name, worker, raw)
 		if err != nil {
 			return nil, fmt.Errorf("%w: vnode %q: %v", pbs.ErrProtocol, name, err)
 		}
+
 		nodes = append(nodes, node)
 	}
-	sort.Slice(nodes, func(i, j int) bool { return nodes[i].Name < nodes[j].Name })
+
+	sort.Slice(nodes, func(i, j int) bool {
+		return nodes[i].Name < nodes[j].Name
+	})
+
 	return nodes, nil
 }
 
@@ -51,23 +94,23 @@ func parseNode(name, worker string, raw json.RawMessage) (pbs.VNode, error) {
 	if data.Mom == "" || data.State == "" {
 		return pbs.VNode{}, fmt.Errorf("missing Mom or state")
 	}
-	total, err := quantity(data.Available["k8s_cpu"])
+	total, err := quantity(data.Available["ncpus"])
 	if err != nil {
-		return pbs.VNode{}, fmt.Errorf("resources_available.k8s_cpu: %w", err)
+		return pbs.VNode{}, fmt.Errorf("resources_available.ncpus: %w", err)
 	}
-	node := pbs.VNode{Name: name, Worker: worker, Mom: data.Mom, State: data.State, AvailableK8sCPU: total}
+	node := pbs.VNode{Name: name, Worker: worker, Mom: data.Mom, State: data.State, AvailableNCPUs: total}
 	// Missing offline counts default to zero. The tracker skips offline vnodes.
-	if raw, exists := data.Assigned["k8s_cpu"]; exists {
-		node.AssignedK8sCPU, err = quantity(raw)
+	if raw, exists := data.Assigned["ncpus"]; exists {
+		node.AssignedNCPUs, err = quantity(raw)
 		if err != nil {
-			return pbs.VNode{}, fmt.Errorf("resources_assigned.k8s_cpu: %w", err)
+			return pbs.VNode{}, fmt.Errorf("resources_assigned.ncpus: %w", err)
 		}
 	} else if !node.IsOffline() {
 		for _, state := range strings.Split(data.State, ",") {
 			switch strings.TrimSpace(state) {
-			case "free", "job-busy", "job-exclusive", "resv-exclusive", "sharing", "busy":
+			case "free", "job-busy", "job-exclusive", "resv-exclusive", "sharing", "busy", "down", "state-unknown", "unknown", "stale", "offline_by_mom":
 			default:
-				return pbs.VNode{}, fmt.Errorf("resources_assigned.k8s_cpu missing in state %q", data.State)
+				return pbs.VNode{}, fmt.Errorf("resources_assigned.ncpus missing in state %q", data.State)
 			}
 		}
 	}

@@ -23,7 +23,6 @@ const (
 
 type haProbe interface {
 	ActiveServer(context.Context) (string, error)
-	ListNodes(context.Context) ([]pbs.VNode, error)
 }
 
 type haObservation struct {
@@ -79,37 +78,8 @@ func (h *HAReadiness) Check(ctx context.Context) (string, error) {
 		return fail(err)
 	}
 
-	nodes, err := h.probe.ListNodes(ctx)
-	if err != nil {
-		return fail(err)
-	}
-
-	if len(nodes) == 0 {
-		return fail(errors.New("no managed PBS vnodes"))
-	}
-
-	for _, node := range nodes {
-		state := strings.ToLower(node.State)
-
-		if state == "" ||
-			strings.Contains(state, "unknown") ||
-			strings.Contains(state, "down") ||
-			strings.Contains(state, "offline") ||
-			strings.Contains(state, "stale") {
-			return fail(fmt.Errorf(
-				"vnode %s is not ready: %s",
-				node.Name, node.State,
-			))
-		}
-	}
-
-	after, err := h.probe.ActiveServer(ctx)
-	if err != nil {
-		return fail(err)
-	}
-
-	if host == "" || host != after {
-		return fail(errors.New("active server changed during inspection"))
+	if host == "" {
+		return fail(errors.New("missing active PBS server"))
 	}
 
 	h.backoff.reset()
@@ -232,7 +202,7 @@ func (r *PodReconciler) readHAAllocation(
 		} else {
 			suspect = allocation.Status != "allocated" ||
 				allocation.JobID != id ||
-				allocation.K8sCPU != cpu ||
+				allocation.NCPUs != cpu ||
 				allocation.Worker != worker
 		}
 	}
@@ -243,7 +213,7 @@ func (r *PodReconciler) readHAAllocation(
 	}
 
 	// GraphQL 응답이 정상인지 확인하고 NotFound를 교차 검증
-	jobs, err := r.Jobs.ListJobs(ctx)
+	jobs, err := r.tenantFor(pod.Namespace).Jobs.ListJobs(ctx)
 	if err != nil {
 		return uncertain(err)
 	}
@@ -276,7 +246,7 @@ func (r *PodReconciler) readHAAllocation(
 		allocation.JobID,
 		allocation.PBSState,
 		allocation.Status,
-		allocation.K8sCPU,
+		allocation.NCPUs,
 		allocation.Worker,
 	)
 
