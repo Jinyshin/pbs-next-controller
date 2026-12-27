@@ -31,7 +31,7 @@ func (r *PodReconciler) clearUnsent(ctx context.Context, submitted *corev1.Pod) 
 }
 
 // Intent writes and rollbacks would otherwise enqueue an immediate retry
-// on every token failure. Reconcile explicitly requeues these transitions.
+// on every token failure. Let Reconcile decide whether to schedule a retry.
 func shouldReconcileUpdate(e event.UpdateEvent) bool {
 	old, oldOK := e.ObjectOld.(*corev1.Pod)
 	p, ok := e.ObjectNew.(*corev1.Pod)

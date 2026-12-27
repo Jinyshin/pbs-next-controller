@@ -313,13 +313,21 @@ func (r *PodReconciler) Reconcile(
 				(errors.Is(err, pbs.ErrNotStarted) || errors.Is(err, pbs.ErrActiveServerUnavailable) ||
 					errors.Is(err, pbs.ErrSubmitRejected)) {
 				message := "PBS request not sent"
-				if errors.Is(err, pbs.ErrSubmitRejected) {
+				badUser := errors.Is(err, pbs.ErrBadUser)
+				if badUser {
+					message = pbs.ErrBadUser.Error()
+				} else if errors.Is(err, pbs.ErrSubmitRejected) {
 					message = "PBS rejected submission"
 				}
 				logger.Info(message)
 				statusErr := r.recordAllocation(ctx, pod, "Failed", map[string]any{"message": message})
 				if cleanupErr := errors.Join(statusErr, r.clearUnsent(ctx, pod)); cleanupErr != nil {
 					return ctrl.Result{}, cleanupErr
+				}
+				// A corrected execution identity needs a new reconciliation
+				// (e.g. a Pod update), not a PBS submit every three seconds.
+				if badUser {
+					return ctrl.Result{}, nil
 				}
 				return wait, nil
 			}

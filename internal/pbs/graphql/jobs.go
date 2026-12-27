@@ -27,6 +27,11 @@ func (c *Client) SubmitJob(ctx context.Context, req pbs.JobRequest) (pbs.JobID, 
 		if e.JobID != "" || data.CreateJob.Node != nil {
 			return "", submitError(req, fmt.Errorf("%w: %w", pbs.ErrUncertain, err))
 		}
+		// PBSE_BADUSER is a server refusal only for a submit payload with no
+		// returned Job. Preserve uncertainty on partial results above.
+		if e.ErrorCode.String() == "15023" {
+			return "", fmt.Errorf("%w: %w", pbs.ErrSubmitRejected, pbs.ErrBadUser)
+		}
 		if errors.Is(err, pbs.ErrPermission) {
 			return "", fmt.Errorf("%w: %w", pbs.ErrSubmitRejected, err)
 		}
@@ -171,6 +176,14 @@ func (c *Client) requestDelete(ctx context.Context, id pbs.JobID) (pbs.DeleteRes
 	if e := data.DeleteJob.Error; e != nil {
 		if e.JobID != "" && e.JobID != id {
 			return "", fmt.Errorf("DeleteJob: %w: %w: error references another Job: %v", pbs.ErrUncertain, pbs.ErrProtocol, e.asError("DeleteJob", c.token))
+		}
+		// Only a direct refusal for this exact Job is actionable. A result
+		// plus an error may come from a mutation that already took effect.
+		if e.ErrorCode.String() == "15007" && e.JobID == id {
+			if data.DeleteJob.Node != nil {
+				return "", fmt.Errorf("%w: delete response includes both a result and a refusal", pbs.ErrUncertain)
+			}
+			return "", fmt.Errorf("%w: %w", pbs.ErrDeleteDenied, pbs.ErrPermission)
 		}
 		if e.ErrorCode.String() == "15139" && strings.EqualFold(strings.TrimSpace(e.ErrorMessage), "Job has finished") {
 			return pbs.DeleteAlreadyFinished, nil

@@ -158,10 +158,34 @@ func (r *PodReconciler) releaseAllocation(
 		return wait, nil
 	}
 
-	_, err = r.tenantFor(pod.Namespace).Jobs.DeleteJob(ctx, id)
-
-	if err != nil && !errors.Is(err, pbs.ErrNotFound) {
+	// Keep the original tenant and finalizer. A different leader can have
+	// the same username but a different PBS request host.
+	result, err := r.tenantFor(pod.Namespace).Jobs.DeleteJob(ctx, id)
+	if errors.Is(err, pbs.ErrUncertain) {
 		return ctrl.Result{}, err
+	}
+	if errors.Is(err, pbs.ErrDeleteDenied) {
+		const reason = "PBS 15007: delete denied; check Job_Owner and request host"
+		logger.Info(reason, "jobID", id, "owner", allocation.Owner)
+		if err := r.recordAllocation(ctx, pod, "Releasing", map[string]any{"message": reason}); err != nil {
+			return ctrl.Result{}, err
+		}
+		// Back off without delaying discovery of a manual owner cancellation
+		// for minutes. Re-read HA and placeholder identity before each retry.
+		return ctrl.Result{RequeueAfter: 20 * time.Second}, nil
+	}
+	if errors.Is(err, pbs.ErrNotFound) || (err == nil && result == pbs.DeleteAlreadyFinished) {
+		// A negative delete response is not an accepted deletion. Wait for
+		// independent qstat/HA confirmation before releasing the finalizer.
+		return wait, r.recordAllocation(ctx, pod, "Releasing", map[string]any{
+			"message": "PBS deletion not acknowledged; verifying job state",
+		})
+	}
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if result != pbs.DeleteRequested {
+		return ctrl.Result{}, pbs.ErrProtocol
 	}
 
 	before := pod.DeepCopy()
@@ -173,5 +197,5 @@ func (r *PodReconciler) releaseAllocation(
 
 	logger.Info("PBS deletion requested", "jobID", id)
 
-	return wait, nil
+	return wait, r.recordAllocation(ctx, pod, "Releasing", map[string]any{"message": "PBS deletion requested"})
 }

@@ -166,6 +166,9 @@ func TestSubmitRejectionBoundary(t *testing.T) {
 		{"unauthorized", 401, "", true},
 		{"forbidden", 403, "", true},
 		{"PBS permission", 200, `{"data":{"createJob":{"error":{"errorCode":15007}}}}`, true},
+		{"bad execution user", 200, `{"data":{"createJob":{"node":null,"error":{"errorCode":15023,"errorMessage":"Bad UID for job execution"}}}}`, true},
+		{"bad execution user with node", 200, `{"data":{"createJob":{"node":{"jobId":"10.pbs"},"error":{"errorCode":15023}}}}`, false},
+		{"bad execution user with ID", 200, `{"data":{"createJob":{"error":{"jobId":"10.pbs","errorCode":"15023"}}}}`, false},
 		{"partial result", 200, `{"data":{"createJob":{"node":{"jobId":"1.pbs"},"error":{"errorCode":15007}}}}`, false},
 		{"field permission", 200, `{"data":null,"errors":[{"path":["createJob","node"],"extensions":{"code":"FORBIDDEN"}}]}`, false},
 		{"gateway", 502, "", false},
@@ -179,6 +182,39 @@ func TestSubmitRejectionBoundary(t *testing.T) {
 			if err == nil || errors.Is(err, pbs.ErrNotStarted) || errors.Is(err, pbs.ErrSubmitRejected) != tc.rejected ||
 				errors.Is(err, pbs.ErrUncertain) == tc.rejected {
 				t.Fatalf("unexpected submit outcome: %v", err)
+			}
+		})
+	}
+}
+
+func TestDeletePermissionBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name, body        string
+		denied, uncertain bool
+	}{
+		{"this job", `"node":null,"error":{"jobId":"314.master","errorCode":"15007"}`, true, false},
+		{"other job", `"error":{"jobId":"3.master","errorCode":15007}`, false, true},
+		{"no id", `"error":{"errorCode":15007}`, false, false},
+		{"partial result", `"node":{"jobId":"314.master"},"error":{"jobId":"314.master","errorCode":15007}`, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var writes atomic.Int32
+			c := testClient(t, func(w http.ResponseWriter, r *http.Request) {
+				req := readRequest(t, r)
+				if req.OperationName == "GetJob" {
+					fmt.Fprint(w, `{"data":{"job":{"node":{"jobId":"314.master"}}}}`)
+					return
+				}
+				if req.OperationName != "DeleteJob" || req.Variables["id"] != "314.master" {
+					t.Error("unexpected delete")
+				}
+				writes.Add(1)
+				fmt.Fprintf(w, `{"data":{"deleteJob":{%s}}}`, tc.body)
+			})
+			result, err := c.DeleteJob(t.Context(), "314.master")
+			if err == nil || result != "" || writes.Load() != 1 || errors.Is(err, pbs.ErrDeleteDenied) != tc.denied ||
+				errors.Is(err, pbs.ErrUncertain) != tc.uncertain || (tc.denied && !errors.Is(err, pbs.ErrPermission)) {
+				t.Fatalf("unexpected delete: result=%q err=%v writes=%d", result, err, writes.Load())
 			}
 		})
 	}
