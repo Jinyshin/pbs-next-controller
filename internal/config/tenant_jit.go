@@ -28,7 +28,7 @@ const (
 )
 
 type tenantGrant struct {
-	user, namespaceUID, uid, gid, state, haHosts string
+	user, namespaceUID, uid, gid, state, haHosts, flatHosts string
 }
 
 type cachedTenantJWT struct {
@@ -40,22 +40,23 @@ type cachedTenantJWT struct {
 // personal namespace and matching NSS identity. Tokens stay in bounded process
 // memory; either HA peer can obtain its own token without a shared token file.
 type TenantJIT struct {
-	reader   client.Reader
-	haHosts  string
-	identity func(string) (string, string, error)
-	issue    func(context.Context, string) (string, error)
-	now      func() time.Time
-	mu       sync.Mutex
-	cache    map[tenantGrant]cachedTenantJWT
+	reader     client.Reader
+	flatServer func(context.Context) (string, error)
+	haHosts    string
+	identity   func(string) (string, string, error)
+	issue      func(context.Context, string) (string, error)
+	now        func() time.Time
+	mu         sync.Mutex
+	cache      map[tenantGrant]cachedTenantJWT
 }
 
-func NewTenantJIT(reader client.Reader, binDir, keyDir, requiredMount, haHosts string) (*TenantJIT, error) {
+func NewTenantJIT(reader client.Reader, binDir, keyDir, requiredMount, haHosts string, flatServer func(context.Context) (string, error)) (*TenantJIT, error) {
 	if reader == nil || os.Geteuid() != 0 || !filepath.IsAbs(binDir) || !filepath.IsAbs(keyDir) ||
 		(requiredMount != "" && !filepath.IsAbs(requiredMount)) {
 		return nil, errors.New("JIT PBS authentication requires root, an API reader and absolute signing paths")
 	}
 	return &TenantJIT{
-		reader: reader, haHosts: haHosts, identity: nssIdentity, now: time.Now,
+		reader: reader, flatServer: flatServer, haHosts: haHosts, identity: nssIdentity, now: time.Now,
 		cache: make(map[tenantGrant]cachedTenantJWT),
 		issue: func(ctx context.Context, user string) (string, error) {
 			return issueTenantJWT(ctx, filepath.Join(binDir, "hpcgentoken"), keyDir, requiredMount, user)
@@ -95,18 +96,12 @@ func (j *TenantJIT) authorize(ctx context.Context, user string, submit bool) (te
 		return tenantGrant{}, errors.New("PBS tenant authorization record unavailable")
 	}
 	grant := tenantGrant{user: cm.Data["user"], namespaceUID: cm.Data["namespaceUID"],
-		uid: cm.Data["uid"], gid: cm.Data["gid"], state: cm.Data["state"], haHosts: cm.Data["haHosts"]}
+		uid: cm.Data["uid"], gid: cm.Data["gid"], state: cm.Data["state"], haHosts: cm.Data["haHosts"], flatHosts: cm.Data["flatuidHosts"]}
 	if cm.DeletionTimestamp != nil || grant.user != user ||
 		grant.namespaceUID == "" || !validUIDGID(grant.uid, grant.gid) ||
 		(grant.state != "enabled" && grant.state != "draining") ||
 		(submit && grant.state != "enabled") {
 		return tenantGrant{}, errors.New("PBS tenant grant invalid or not enabled")
-	}
-	// This is administrator attestation that the native same-user trust
-	// matrix was provisioned and verified on BOTH PBS hosts. PBS still
-	// decides authorization; it is not a replacement for ruserok.
-	if submit && j.haHosts != "" && grant.haHosts != j.haHosts {
-		return tenantGrant{}, errors.New("PBS tenant HA host authorization is not approved")
 	}
 	ns := &corev1.Namespace{}
 	if err := j.reader.Get(ctx, client.ObjectKey{Name: "pbs-next-" + user}, ns); err != nil {
@@ -120,6 +115,23 @@ func (j *TenantJIT) authorize(ctx context.Context, user string, submit bool) (te
 	uid, gid, err := j.identity(user)
 	if err != nil || uid != grant.uid || gid != grant.gid {
 		return tenantGrant{}, errors.New("PBS tenant UID/GID does not match local account")
+	}
+	// Separate grant fields ensure older controllers cannot mistake flatuid
+	// approval for a verified host trust matrix. Keep cleanup available.
+	if submit {
+		if _, flat := cm.Data["flatuidHosts"]; flat {
+			_, mixed := cm.Data["haHosts"]
+			if mixed || j.haHosts == "" || grant.flatHosts != j.haHosts || j.flatServer == nil {
+				return tenantGrant{}, errors.New("invalid PBS flatuid HA grant")
+			}
+			host, err := j.flatServer(ctx)
+			a, b, ok := strings.Cut(j.haHosts, ",")
+			if err != nil || !ok || host == "" || (host != a && host != b) {
+				return tenantGrant{}, errors.New("PBS flatuid not confirmed on approved active server")
+			}
+		} else if j.haHosts != "" && grant.haHosts != j.haHosts {
+			return tenantGrant{}, errors.New("PBS tenant HA host authorization is not approved")
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return tenantGrant{}, err
@@ -146,6 +158,7 @@ func (j *TenantJIT) Token(ctx context.Context, user string, submit bool) (string
 	key := grant
 	key.state = ""
 	key.haHosts = ""
+	key.flatHosts = ""
 	now := j.now()
 	if v, ok := j.cache[key]; ok {
 		if ValidateTenantClaims(v.token, user, now.Add(jitRenewBefore)) == nil {

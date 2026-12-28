@@ -141,3 +141,22 @@ do not blindly restore backups over new user changes.
 5. Confirm a missing grant/host attestation blocks new submits, while
    removing the approval field does not prevent cleanup of existing jobs
    if native authorization still permits it.
+
+## A7 optional policy for sites already using flatuid
+
+Existing haHosts grants still require native trust checks during provisioning.
+For a site with centrally controlled accounts and trusted submission hosts,
+an administrator can instead approve a new tenant with:
+
+    scripts/pbs-next-user add alice --flatuid-hosts pbs-next-master,pbs-next-second --dry-run
+
+Remove --dry-run only after verifying both peers and site policy. This writes
+flatuidHosts instead of haHosts. Never mix fields. An old HA controller will
+not accept the new grant for submissions. Use check with the same option.
+The adapter and controller never write PBS configuration or host trust.
+Every submit authorization for these grants verifies qstat -Bf -F json on
+demand. There is no idle polling or cached positive policy decision.
+Unknown, absent or disabled flatuid blocks new work. Cleanup still uses
+the original tenant and remains subject to PBS permissions. Before changing
+site policy drain affected tenants and finish their jobs. Confirm the
+active PBS host, UID/GID mapping and native job isolation after failover.

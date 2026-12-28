@@ -66,3 +66,38 @@ func TestJITHARequiresAttestationOnlyForFreshSubmission(t *testing.T) {
 		t.Fatal("offline signer bypass")
 	}
 }
+
+func TestJITFlatUID(t *testing.T) {
+	j, c, mints := jitFixture(t)
+	j.haHosts = "master,second"
+	grantChange(t, c, func(cm *corev1.ConfigMap) { cm.Data["flatuidHosts"] = j.haHosts })
+	check := func(submit, ok bool) {
+		t.Helper()
+		token, err := j.Token(t.Context(), "alice", submit)
+		if (err == nil) != ok || (token != "") != ok {
+			t.Fatalf("submit=%v want=%v got %v", submit, ok, err)
+		}
+	}
+	check(true, false)
+	host := "master"
+	j.flatServer = func(context.Context) (string, error) { return host, nil }
+	check(true, true)
+	host = "second"
+	check(true, true)
+	host = "other"
+	check(true, false)
+	j.flatServer = func(context.Context) (string, error) { return "", errors.New("qstat failed") }
+	check(true, false)
+	check(false, true)
+	j.flatServer = func(context.Context) (string, error) { return "master", nil }
+	grantChange(t, c, func(cm *corev1.ConfigMap) { cm.Data["haHosts"] = j.haHosts })
+	check(true, false)
+	grantChange(t, c, func(cm *corev1.ConfigMap) { delete(cm.Data, "haHosts"); cm.Data["flatuidHosts"] = "master,other" })
+	check(true, false)
+	grantChange(t, c, func(cm *corev1.ConfigMap) { cm.Data["flatuidHosts"] = j.haHosts; cm.Data["state"] = "draining" })
+	check(true, false)
+	check(false, true)
+	if *mints != 1 {
+		t.Fatal(*mints)
+	}
+}

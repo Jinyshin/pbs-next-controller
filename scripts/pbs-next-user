@@ -137,7 +137,21 @@ def update_state(obj, state):
          "--type=json", "-p", json.dumps(patch))
 
 
-def perform(action, username=None, preview=False, ha_hosts=None, ha_verified=False):
+def check_flatuid(pair):
+    proc = subprocess.run(["/opt/pbs/bin/qstat", "-Bf", "-F", "json"],
+                          capture_output=True, check=True, timeout=8)
+    servers = json.loads(proc.stdout)["Server"]
+    require(len(servers) == 1, "ambiguous server")
+    s = next(iter(servers.values()))
+    require(s.get("server_host", "").lower().rstrip(".") in pair.split(",") and
+            s.get("server_state", "").lower() in ("active", "scheduling", "idle") and
+            str(s.get("flatuid")).lower() == "true", "flatuid not confirmed on active PBS host")
+
+
+def perform(action, username=None, preview=False, ha_hosts=None, ha_verified=False, flat_hosts=None):
+    require(flat_hosts is None or (flat_hosts and action in ("add", "check") and
+            ha_hosts is None and not ha_verified), "use one HA policy")
+    flat = ha_pair(flat_hosts) if flat_hosts else None
     require(not ha_verified or (ha_hosts and action == "add"), "invalid HA attestation")
     require(not ha_hosts or action in ("add", "check"), "HA hosts only for add/check")
     pair = ha_pair(ha_hosts) if ha_hosts else None
@@ -163,6 +177,15 @@ def perform(action, username=None, preview=False, ha_hosts=None, ha_verified=Fal
             update_state(current, "draining")
         return
     expected = dict(grant_data(username))
+    if flat:
+        check_flatuid(flat)
+        expected["flatuidHosts"] = flat
+        print("Verified live PBS flatuid:", flat)
+    if current:
+        old = current["data"]
+        require(not (flat and "haHosts" in old) and not (pair and "flatuidHosts" in old),
+                "HA policy change requires separate review")
+        require("flatuidHosts" not in old or flat, "specify --flatuid-hosts for this grant")
     if pair:
         check_local_trust(username, pair)
     if current:
@@ -197,19 +220,95 @@ def perform(action, username=None, preview=False, ha_hosts=None, ha_verified=Fal
              metadata=dict(name=username, namespace=AUTHZ), data=expected))
 
 
+def provision(user, uid, gid, subject, namespace_uid, preview, hosts, verified, flat):
+    """Root-only entry point for a trusted site provisioning event."""
+    require(subject == user and uid and gid and identity(user) == (uid, gid),
+            "approved Kubernetes subject or NSS identity mismatch")
+    require(bool(hosts) != bool(flat) and bool(hosts) == verified,
+            "choose verified native HA or live flatuid HA")
+    pair = ha_pair(hosts or flat)
+    ns = "pbs-next-" + user
+    live = get("namespace", ns)
+    current = get("configmap", user, AUTHZ)
+    if live:
+        require(namespace_uid and namespace_uid == live["metadata"]["uid"],
+                "existing namespace requires its approved UID")
+        data = grant_data(user)
+        require(data["namespaceUID"] == namespace_uid and
+                (data["uid"], data["gid"]) == (uid, gid), "identity changed")
+    else:
+        require(not namespace_uid and not current, "missing namespace or orphan grant")
+    policy = "haHosts" if hosts else "flatuidHosts"
+    if current:
+        require(not current["metadata"].get("deletionTimestamp") and
+                current.get("data") == dict(data, **{policy: pair}),
+                "existing grant differs or is draining")
+    if hosts:
+        check_local_trust(user, pair)
+    else:
+        check_flatuid(pair)
+    if current:
+        print("Existing enabled grant matches. No changes.")
+        return
+    if preview:
+        print("PLAN", ns, "reuse verified RBAC" if live else "create restricted namespace and four RBAC objects",
+              "then create grant", policy, pair, "No changes.")
+        return
+    if not live:
+        result = kube("create", "-f", "-", obj=dict(apiVersion="v1", kind="Namespace",
+            metadata=dict(name=ns, labels={"pod-security.kubernetes.io/enforce": "restricted"})))
+        namespace_uid = result["metadata"]["uid"]
+        print("Created", ns, namespace_uid, "Inspect any incomplete setup before retrying.", flush=True)
+        subjects = {CONTROLLER: dict(kind="ServiceAccount", name=CONTROLLER, namespace="pbs-next"),
+                    "workload-user": dict(apiGroup=GROUP, kind="User", name=user)}
+        for role, rules in expected_rules().items():
+            for kind, fields in (("Role", dict(rules=rules)),
+                                 ("RoleBinding", expected_binding(role, subjects[role]))):
+                now = get("namespace", ns)
+                require(now and now["metadata"]["uid"] == namespace_uid and
+                        now.get("status", {}).get("phase") == "Active" and
+                        not now["metadata"].get("deletionTimestamp") and
+                        now["metadata"].get("labels", {}).get("pod-security.kubernetes.io/enforce") == "restricted",
+                        "namespace changed during provisioning")
+                kube("create", "-f", "-", obj=dict(apiVersion=GROUP + "/v1", kind=kind,
+                     metadata=dict(name=role, namespace=ns), **fields))
+    data = grant_data(user)
+    require(data["namespaceUID"] == namespace_uid and
+            (data["uid"], data["gid"]) == (uid, gid), "identity changed before grant")
+    if hosts:
+        check_local_trust(user, pair)
+    else:
+        check_flatuid(pair)
+    data[policy] = pair
+    kube("create", "-f", "-", obj=dict(apiVersion="v1", kind="ConfigMap",
+         metadata=dict(name=user, namespace=AUTHZ), data=data))
+    print("Provisioned", user, ns, namespace_uid, policy, pair)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action", choices=("add", "check", "disable", "list"))
+    p.add_argument("action", choices=("add", "check", "disable", "list", "provision"))
     p.add_argument("user", nargs="?")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--flatuid-hosts", help="approved pair with live PBS flatuid enabled")
     p.add_argument("--ha-hosts", help="exact co-located PBS HA host pair")
     p.add_argument("--ha-verified", action="store_true",
                    help="administrator attests matching UID/GID and ALLOW matrix on both hosts")
+    p.add_argument("--uid")
+    p.add_argument("--gid")
+    p.add_argument("--subject", help="site-verified Kubernetes username")
+    p.add_argument("--namespace-uid", help="required when reusing an existing namespace")
     a = p.parse_args()
     require(os.geteuid() == 0, "site administrator only")
+    if a.action == "provision":
+        os.umask(0o077)
+        return provision(a.user, a.uid, a.gid, a.subject, a.namespace_uid, a.dry_run,
+                         a.ha_hosts, a.ha_verified, a.flatuid_hosts)
+    require(not any(x is not None for x in (a.uid, a.gid, a.subject, a.namespace_uid)),
+            "identity arguments require provision")
     require(not a.dry_run or a.action in ("add", "disable"), "invalid dry-run")
     os.umask(0o077)
-    perform(a.action, a.user, a.dry_run, a.ha_hosts, a.ha_verified)
+    perform(a.action, a.user, a.dry_run, a.ha_hosts, a.ha_verified, a.flatuid_hosts)
 
 
 if __name__ == "__main__":

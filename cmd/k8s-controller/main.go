@@ -176,7 +176,7 @@ func main() {
 				log.Fatal(err)
 			}
 			provider, err := config.NewTenantJIT(mgr.GetAPIReader(), binDir,
-				os.Getenv("PBS_TENANT_JIT_KEY_DIR"), os.Getenv("PBS_TENANT_JIT_REQUIRED_MOUNT"), haHosts)
+				os.Getenv("PBS_TENANT_JIT_KEY_DIR"), os.Getenv("PBS_TENANT_JIT_REQUIRED_MOUNT"), haHosts, local.FlatUIDServer)
 			if err != nil {
 				log.Fatal(err)
 			}
