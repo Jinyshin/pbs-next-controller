@@ -18,11 +18,12 @@ func (c *Client) SubmitJob(ctx context.Context, req pbs.JobRequest) (pbs.JobID, 
 	}
 	input := buildSubmitInput(req)
 	var data struct{ CreateJob payload }
-	if err := c.Execute(ctx, "SubmitJob", submitQuery, map[string]any{"input": input}, &data); err != nil {
+	var tokenUsed string
+	if err := c.execute(ctx, "SubmitJob", submitQuery, map[string]any{"input": input}, &data, &tokenUsed); err != nil {
 		return "", submitError(req, err)
 	}
 	if e := data.CreateJob.Error; e != nil {
-		err := e.asError("SubmitJob", c.token)
+		err := e.asError("SubmitJob", tokenUsed)
 		// An ID or result node can indicate partial success. Never replay it.
 		if e.JobID != "" || data.CreateJob.Node != nil {
 			return "", submitError(req, fmt.Errorf("%w: %w", pbs.ErrUncertain, err))
@@ -75,6 +76,10 @@ func buildSubmitInput(req pbs.JobRequest) map[string]any {
 
 	if req.HoldUntilReleased {
 		input["rerunnable"] = true
+		// Keep placeholder stdout/stderr in the private job directory. PBS
+		// removes it at exit without copying files back to the submit host.
+		input["keepFiles"] = true
+		input["privateJobDir"] = true
 	}
 	if req.WalltimeSeconds > 0 {
 		resources := input["resourcesRequested"].(map[string]any)
@@ -99,11 +104,12 @@ func (c *Client) GetJob(ctx context.Context, id pbs.JobID) (pbs.Job, error) {
 		return pbs.Job{}, err
 	}
 	var data struct{ Job payload }
-	if err := c.Execute(ctx, "GetJob", getQuery, map[string]any{"id": id}, &data); err != nil {
+	var tokenUsed string
+	if err := c.execute(ctx, "GetJob", getQuery, map[string]any{"id": id}, &data, &tokenUsed); err != nil {
 		return pbs.Job{}, err
 	}
 	if e := data.Job.Error; e != nil {
-		return pbs.Job{}, e.asError("GetJob", c.token)
+		return pbs.Job{}, e.asError("GetJob", tokenUsed)
 	}
 	job, err := data.Job.Node.job(id)
 	if err != nil {
@@ -170,12 +176,13 @@ func (c *Client) DeleteJob(ctx context.Context, id pbs.JobID) (pbs.DeleteResult,
 // the response does not confirm what happened.
 func (c *Client) requestDelete(ctx context.Context, id pbs.JobID) (pbs.DeleteResult, error) {
 	var data struct{ DeleteJob payload }
-	if err := c.Execute(ctx, "DeleteJob", deleteQuery, map[string]any{"id": id}, &data); err != nil {
+	var tokenUsed string
+	if err := c.execute(ctx, "DeleteJob", deleteQuery, map[string]any{"id": id}, &data, &tokenUsed); err != nil {
 		return "", err
 	}
 	if e := data.DeleteJob.Error; e != nil {
 		if e.JobID != "" && e.JobID != id {
-			return "", fmt.Errorf("DeleteJob: %w: %w: error references another Job: %v", pbs.ErrUncertain, pbs.ErrProtocol, e.asError("DeleteJob", c.token))
+			return "", fmt.Errorf("DeleteJob: %w: %w: error references another Job: %v", pbs.ErrUncertain, pbs.ErrProtocol, e.asError("DeleteJob", tokenUsed))
 		}
 		// Only a direct refusal for this exact Job is actionable. A result
 		// plus an error may come from a mutation that already took effect.
@@ -188,7 +195,7 @@ func (c *Client) requestDelete(ctx context.Context, id pbs.JobID) (pbs.DeleteRes
 		if e.ErrorCode.String() == "15139" && strings.EqualFold(strings.TrimSpace(e.ErrorMessage), "Job has finished") {
 			return pbs.DeleteAlreadyFinished, nil
 		}
-		return "", e.asError("DeleteJob", c.token)
+		return "", e.asError("DeleteJob", tokenUsed)
 	}
 	if _, err := data.DeleteJob.Node.job(id); err != nil {
 		return "", fmt.Errorf("DeleteJob: %w: %w", pbs.ErrUncertain, err)

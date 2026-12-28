@@ -1,0 +1,53 @@
+# Apply only as the site administrator before enabling JIT on either peer.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pbs-tenant-authz
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pbs-next-tenant-grant-reader
+  namespace: pbs-tenant-authz
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pbs-next-tenant-grant-reader
+  namespace: pbs-tenant-authz
+subjects:
+  - kind: ServiceAccount
+    name: pbs-next-controller
+    namespace: pbs-next
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: pbs-next-tenant-grant-reader
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: pbs-next-tenant-namespace-reader
+rules:
+  - apiGroups: [""]
+    resources: ["namespaces"]
+    verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: pbs-next-tenant-namespace-reader
+subjects:
+  - kind: ServiceAccount
+    name: pbs-next-controller
+    namespace: pbs-next
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: pbs-next-tenant-namespace-reader

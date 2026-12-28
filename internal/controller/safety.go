@@ -108,21 +108,15 @@ func (r *PodReconciler) checkActiveAllocations(
 
 	pods := &corev1.PodList{}
 
-	for _, namespace := range r.managedNamespaces() {
-		namespacePods := &corev1.PodList{}
-
-		if err := r.Reader.List(
-			ctx, namespacePods, client.InNamespace(namespace),
-		); err != nil {
-			return err
-		}
-
-		pods.Items = append(pods.Items, namespacePods.Items...)
+	// A single fresh cluster-wide list includes newly registered namespaces
+	// and allocations whose token disappeared. Do not filter by labels on
+	// the API request: finalizer-bearing Pods can require recovery.
+	if err := r.Reader.List(ctx, pods); err != nil {
+		return err
 	}
 
 	for _, pod := range pods.Items {
-		if pod.Labels[Managed] != "true" &&
-			!controllerutil.ContainsFinalizer(&pod, Finalizer) {
+		if !r.managedPod(&pod) {
 			continue
 		}
 

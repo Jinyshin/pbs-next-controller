@@ -232,7 +232,11 @@ func (r *PodReconciler) readHAAllocation(
 	}
 
 	// GraphQL 응답이 정상인지 확인하고 NotFound를 교차 검증
-	jobs, err := r.tenantFor(pod.Namespace).Jobs.ListJobs(ctx)
+	jobClient, err := r.jobsFor(pod.Namespace)
+	if err != nil {
+		return uncertain(err)
+	}
+	jobs, err := jobClient.ListJobs(ctx)
 	if err != nil {
 		return uncertain(err)
 	}

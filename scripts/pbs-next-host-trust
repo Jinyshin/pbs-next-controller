@@ -1,0 +1,303 @@
+#!/usr/bin/python3 -I
+"""Site-admin-only, one-shot native PBS HA same-user trust provisioning.
+
+Check both PBS servers independently. Apply requires explicit account UID/GID
+and approval, changes only the approved user's own .rhosts as that user, and
+never changes flatuid, hosts.equiv, PBS ACLs, or SSH settings.
+"""
+import argparse
+import ctypes
+import fcntl
+import os
+import pwd
+import re
+import secrets
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+
+MAX = 65536
+USER = re.compile(r"[a-z0-9][a-z0-9-]{0,53}")
+HOST = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+
+
+class Stop(Exception):
+    pass
+
+
+def need(ok, reason):
+    if not ok:
+        raise Stop(reason)
+
+
+def host_pair(value):
+    names = value.lower().rstrip(".").split(",")
+    names = [n.rstrip(".") for n in names]
+    need(len(names) == 2 and len(set(names)) == 2 and all(
+        n != "localhost" and len(n) <= 253 and
+        all(HOST.fullmatch(label) for label in n.split(".")) and
+        not re.fullmatch(r"[0-9.]+", n) for n in names), "invalid canonical HA host pair")
+    return tuple(sorted(names))
+
+
+def local_host(hosts):
+    names = {socket.gethostname().lower().rstrip("."), socket.getfqdn().lower().rstrip(".")}
+    matches = names.intersection(hosts)
+    need(len(matches) == 1, "run only on one of the approved PBS HA hosts")
+    return next(iter(matches))
+
+
+def account(name):
+    need(USER.fullmatch(name or "") and not name.endswith("-") and
+         name not in ("root", "user", "nobody"), "invalid tenant username")
+    try:
+        p = pwd.getpwnam(name)
+        r = pwd.getpwuid(p.pw_uid)
+    except KeyError:
+        raise Stop("tenant account absent")
+    need(p.pw_name == name and r.pw_name == name and r.pw_gid == p.pw_gid and
+         1000 <= p.pw_uid < 4294967295 and p.pw_uid != 65534 and
+         0 < p.pw_gid < 4294967295 and p.pw_gid != 65534,
+         "ineligible or ambiguous NSS account")
+    need(os.path.isabs(p.pw_dir) and os.path.normpath(p.pw_dir) != "/",
+         "unsafe home directory")
+    return p
+
+
+def matrix(hosts, name):
+    # Native glibc check, same as the PBS authorization diagnostic.
+    check = ctypes.CDLL(None).ruserok
+    check.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p]
+    check.restype = ctypes.c_int
+    u = name.encode("ascii")
+    return {h: check(h.encode("ascii"), 0, u, u) == 0 for h in hosts}
+
+
+def report(local, p, answers):
+    print(local, p.pw_name, "uid="+str(p.pw_uid), "gid="+str(p.pw_gid),
+          *(h+"="+("ALLOW" if result else "DENY") for h, result in answers.items()), flush=True)
+
+
+def legacy_listener_check():
+    # Conservative checks, not a complete security audit. The administrator
+    # must separately review socket activation, PAM and sshd Match sections.
+    ss = shutil.which("ss", path="/usr/sbin:/usr/bin:/sbin:/bin")
+    sshd = shutil.which("sshd", path="/usr/sbin:/usr/bin:/sbin:/bin")
+    need(ss and sshd, "review legacy remote access services before changing trust")
+    try:
+        listeners = subprocess.run([ss, "-H", "-ltn"], check=True,
+            capture_output=True, text=True, timeout=10).stdout
+        for line in listeners.splitlines():
+            cols = line.split()
+            need(len(cols) >= 4, "cannot inspect TCP listener")
+            need(cols[3].rsplit(":", 1)[-1] not in ("512", "513", "514"),
+                 "legacy remote access port listening; review site policy")
+        conf = subprocess.run([sshd, "-T"], check=True,
+            capture_output=True, text=True, timeout=10).stdout
+        need("hostbasedauthentication no" in conf.splitlines(),
+             "SSH host-based authentication enabled or not confirmed")
+    except (OSError, subprocess.SubprocessError):
+        raise Stop("cannot verify legacy service safety")
+
+
+def global_policy_check():
+    # Do not append user trust in the presence of an explicit complex global
+    # policy. Some libc implementations differ on deny-rule precedence.
+    try:
+        fd = os.open("/etc/hosts.equiv", os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return
+    try:
+        st = os.fstat(fd)
+        need(stat.S_ISREG(st.st_mode) and st.st_uid == 0 and
+             not st.st_mode & 0o022, "unsafe global host policy; manual review")
+        append_plan(read_limited(fd), (), "unused")
+    finally:
+        os.close(fd)
+
+
+def append_plan(raw, hosts, name):
+    """Preserve every existing byte. Refuse complex trust policy changes."""
+    need(len(raw) <= MAX and b"\x00" not in raw, "unsafe .rhosts size/content")
+    try:
+        lines = raw.decode("ascii").splitlines()
+    except UnicodeError:
+        raise Stop("non-ASCII .rhosts: manual review")
+    present = set()
+    for line in lines:
+        entry = line.split("#", 1)[0].split()
+        if not entry:
+            continue
+        # Never modify a policy containing wildcard, deny or netgroup rules.
+        need(len(entry) <= 2 and all(
+            re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", item)
+            for item in entry), "complex .rhosts policy: manual review")
+        host = entry[0].lower().rstrip(".")
+        if len(entry) == 2 and entry[1] == name:
+            present.add(host)
+        elif len(entry) == 1:
+            # Keep single-host same-user entries without duplicating them.
+            present.add(host)
+    missing = [h for h in hosts if h not in present]
+    if not missing:
+        return b""
+    prefix = b"\n" if raw and not raw.endswith(b"\n") else b""
+    return prefix + "".join(h+" "+name+"\n" for h in missing).encode("ascii")
+
+
+def safe_file(st, uid):
+    need(stat.S_ISREG(st.st_mode) and st.st_uid == uid and st.st_nlink == 1
+         and not st.st_mode & 0o022, "unsafe or non-user-owned .rhosts")
+
+
+def read_limited(fd):
+    chunks = bytearray()
+    while len(chunks) <= MAX:
+        buf = os.read(fd, min(8192, MAX+1-len(chunks)))
+        if not buf:
+            break
+        chunks.extend(buf)
+    need(len(chunks) <= MAX, "oversize .rhosts")
+    return bytes(chunks)
+
+
+def snapshot(st):
+    return (st.st_dev, st.st_ino, st.st_uid, st.st_gid, st.st_mode, st.st_nlink,
+            st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def mutate_as_user(p, hosts):
+    # Permanently discard root before opening ANY user home path.
+    os.initgroups(p.pw_name, p.pw_gid)
+    os.setresgid(p.pw_gid, p.pw_gid, p.pw_gid)
+    os.setresuid(p.pw_uid, p.pw_uid, p.pw_uid)
+    need(os.getresuid() == (p.pw_uid,)*3 and os.getresgid() == (p.pw_gid,)*3,
+         "could not discard privilege")
+    os.umask(0o077)
+    d = os.open(p.pw_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        need(os.fstat(d).st_uid == p.pw_uid, "home not owned by the approved user")
+        flags = os.O_RDWR | os.O_APPEND | os.O_NONBLOCK | os.O_NOFOLLOW
+        created = False
+        try:
+            fd = os.open(".rhosts", flags, dir_fd=d)
+        except FileNotFoundError:
+            fd = os.open(".rhosts", flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=d)
+            created = True
+        try:
+            safe_file(os.fstat(fd), p.pw_uid)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            before = os.fstat(fd)
+            raw = read_limited(fd)
+            addition = append_plan(raw, hosts, p.pw_name)
+            if not addition:
+                print("No new lines; check existing host policy/DNS if denied.", flush=True)
+                return
+            need(len(raw) + len(addition) <= MAX, "result too large")
+            # Backup as the same user (never write or chown home files as root).
+            if not created:
+                backup = ".rhosts.pbs-next-backup."+secrets.token_hex(8)
+                b = os.open(backup, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                            0o600, dir_fd=d)
+                with os.fdopen(b, "wb") as out:
+                    out.write(raw)
+                    out.flush()
+                    os.fsync(out.fileno())
+                print("Backup:", os.path.join(p.pw_dir, backup), flush=True)
+            now = os.stat(".rhosts", dir_fd=d, follow_symlinks=False)
+            need(snapshot(before) == snapshot(now) == snapshot(os.fstat(fd)),
+                 ".rhosts changed concurrently; no append")
+            # Append only explicit same-user lines; do not replace or chmod.
+            need(os.write(fd, addition) == len(addition), "short write; inspect backup")
+            os.fsync(fd)
+            print("Appended exact same-user HA host entries for", p.pw_name, flush=True)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(d)
+
+
+def apply_one(p, hosts):
+    # Fork before the privilege drop; the parent performs the native check.
+    # No shell, user-provided command, or root write to the user home.
+    sys.stdout.flush()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            mutate_as_user(p, hosts)
+        except (Stop, OSError) as exc:
+            print("STOP:", str(exc) if isinstance(exc, Stop) else type(exc).__name__,
+                  file=sys.stderr, flush=True)
+            os._exit(1)
+        except Exception:
+            print("STOP: host trust update failed", file=sys.stderr, flush=True)
+            os._exit(1)
+        os._exit(0)
+    _, status = os.waitpid(pid, 0)
+    need(os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0,
+         "user-side trust update failed; inspect output")
+
+
+def parse_expected(item):
+    fields = item.split(":")
+    need(len(fields) == 3 and all(re.fullmatch(r"[0-9]+", n) for n in fields[1:]),
+         "account must be name:uid:gid")
+    return fields[0], int(fields[1]), int(fields[2])
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("action", choices=("check", "apply"))
+    p.add_argument("--hosts", required=True, help="two exact PBS host names, comma separated")
+    p.add_argument("--user", action="append", default=[])
+    p.add_argument("--account", action="append", default=[], help="name:uid:gid from site provisioning")
+    p.add_argument("--ack-host-trust", action="store_true",
+                   help="site approval of same-user .rhosts trust between these two hosts")
+    a = p.parse_args()
+    need(os.geteuid() == 0, "site administrator only")
+    hosts = host_pair(a.hosts)
+    local = local_host(hosts)
+    if a.action == "check":
+        need(a.user and not a.account and not a.ack_host_trust, "check requires --user only")
+        # Read-only. Nonzero means at least one native trust check failed.
+        results = []
+        for name in a.user:
+            u = account(name)
+            answers = matrix(hosts, name)
+            report(local, u, answers)
+            results.append(all(answers.values()))
+        return 0 if all(results) else 2
+    need(a.account and not a.user and a.ack_host_trust,
+         "apply requires explicit --account and --ack-host-trust")
+    # Validate ALL accounts before making any changes.
+    users = []
+    seen = set()
+    for item in a.account:
+        name, uid, gid = parse_expected(item)
+        u = account(name)
+        need((u.pw_uid, u.pw_gid) == (uid, gid) and name not in seen,
+             "approved UID/GID mismatch or duplicate account")
+        seen.add(name)
+        users.append(u)
+    global_policy_check()
+    legacy_listener_check()
+    for u in users:
+        before = matrix(hosts, u.pw_name)
+        report(local, u, before)
+        if not all(before.values()):
+            apply_one(u, hosts)
+        after = matrix(hosts, u.pw_name)
+        report(local, u, after)
+        need(all(after.values()), "native PBS host trust still denied; no HA approval")
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Stop as e:
+        sys.exit("STOP: "+str(e))
+    except Exception as e:
+        sys.exit("STOP: "+type(e).__name__)

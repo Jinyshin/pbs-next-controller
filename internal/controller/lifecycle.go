@@ -160,7 +160,11 @@ func (r *PodReconciler) releaseAllocation(
 
 	// Keep the original tenant and finalizer. A different leader can have
 	// the same username but a different PBS request host.
-	result, err := r.tenantFor(pod.Namespace).Jobs.DeleteJob(ctx, id)
+	jobClient, err := r.jobsFor(pod.Namespace)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	result, err := jobClient.DeleteJob(ctx, id)
 	if errors.Is(err, pbs.ErrUncertain) {
 		return ctrl.Result{}, err
 	}

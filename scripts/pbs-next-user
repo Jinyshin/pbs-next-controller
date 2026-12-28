@@ -1,0 +1,221 @@
+#!/usr/bin/python3 -I
+"""Optional administrator adapter for the existing K3s personal namespaces.
+
+The site's identity/namespace provisioning system can create the same grant
+directly instead. No PBS JWT, remote-peer polling, idle window or restart.
+"""
+import argparse
+import ctypes
+import json
+import os
+import pwd
+import re
+import socket
+import subprocess
+import sys
+
+AUTHZ = "pbs-tenant-authz"
+GROUP = "rbac.authorization.k8s.io"
+KUBE = ["/usr/local/bin/k3s", "kubectl",
+        "--kubeconfig=/etc/rancher/k3s/k3s.yaml", "--request-timeout=10s"]
+CONTROLLER = "pbs-next-controller"
+
+
+class Stop(Exception):
+    pass
+
+
+def require(ok, reason):
+    if not ok:
+        raise Stop(reason)
+
+
+def kube(*args, obj=None):
+    p = subprocess.run(KUBE + list(args) + ["-o", "json"],
+                       input=None if obj is None else json.dumps(obj).encode(),
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       timeout=20, check=False)
+    require(p.returncode == 0, "Kubernetes request failed: " + args[0])
+    return json.loads(p.stdout) if p.stdout.strip() else None
+
+
+def get(kind, name, ns=None):
+    return kube("get", kind, name, "--ignore-not-found",
+                *(["-n", ns] if ns else []))
+
+
+def identity(name):
+    require(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,53}", name or "") and
+            not name.endswith("-") and name not in ("root", "user", "nobody"),
+            "invalid or reserved tenant name")
+    try:
+        p = pwd.getpwnam(name)
+        back = pwd.getpwuid(p.pw_uid)
+    except KeyError:
+        raise Stop("no eligible NSS account")
+    require(p.pw_name == name and back.pw_name == name and back.pw_gid == p.pw_gid
+            and 1000 <= p.pw_uid < 4294967295 and p.pw_uid != 65534
+            and 0 < p.pw_gid < 4294967295 and p.pw_gid != 65534,
+            "ineligible or ambiguous NSS account")
+    return str(p.pw_uid), str(p.pw_gid)
+
+
+def ha_pair(value):
+    names = [n.lower().rstrip(".") for n in value.split(",")]
+    label = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+    require(len(names) == 2 and len(set(names)) == 2 and all(
+        len(n) <= 253 and n != "localhost" and
+        all(label.fullmatch(x) for x in n.split(".")) and
+        not re.fullmatch(r"[0-9.]+", n) for n in names), "invalid HA host pair")
+    return ",".join(sorted(names))
+
+
+def check_local_trust(user, pair):
+    hosts = pair.split(",")
+    local = {socket.gethostname().lower().rstrip("."), socket.getfqdn().lower().rstrip(".")}
+    require(len(local.intersection(hosts)) == 1, "run on an approved PBS HA host")
+    check = ctypes.CDLL(None).ruserok
+    check.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p]
+    check.restype = ctypes.c_int
+    u = user.encode("ascii")
+    for host in hosts:
+        require(check(host.encode("ascii"), 0, u, u) == 0,
+                "local native PBS host trust denied: " + host)
+
+
+def expected_binding(name, subject):
+    return dict(roleRef=dict(apiGroup=GROUP, kind="Role", name=name),
+                subjects=[subject])
+
+
+def expected_rules():
+    def rule(group, resources, verbs):
+        return dict(apiGroups=[group], resources=resources.split(), verbs=verbs.split())
+    return {
+        CONTROLLER: [
+            rule("", "pods", "get list watch patch delete"),
+            rule("", "events", "create patch"),
+            rule("events.k8s.io", "events", "create patch"),
+            rule("pbs-next.io", "allocations", "get list watch create patch update"),
+            rule("pbs-next.io", "allocations/status", "get patch update")],
+        "workload-user": [
+            rule("", "pods", "get list watch create patch delete"),
+            rule("", "pods/exec", "get create"),
+            rule("", "pods/log", "get"),
+            rule("batch", "jobs", "get list watch create patch delete"),
+            rule("", "events", "get list watch")]}
+
+
+def grant_data(user):
+    uid, gid = identity(user)
+    ns = "pbs-next-" + user
+    live = get("namespace", ns)
+    require(live and live.get("status", {}).get("phase") == "Active" and
+            not live["metadata"].get("deletionTimestamp") and
+            live["metadata"].get("labels", {}).get("pod-security.kubernetes.io/enforce") == "restricted",
+            "provision an active restricted tenant namespace using site RBAC first")
+    bindings = {
+        CONTROLLER: expected_binding(CONTROLLER,
+            dict(kind="ServiceAccount", name=CONTROLLER, namespace="pbs-next")),
+        "workload-user": expected_binding("workload-user",
+            dict(apiGroup=GROUP, kind="User", name=user))}
+    for role, rules in expected_rules().items():
+        obj = get("role", role, ns)
+        require(obj and obj.get("rules") == rules, "review Role/" + role)
+        obj = get("rolebinding", role, ns)
+        require(obj and all(obj.get(k) == v for k, v in bindings[role].items()),
+                "review RoleBinding/" + role)
+    return dict(user=user, uid=uid, gid=gid, namespaceUID=live["metadata"]["uid"], state="enabled")
+
+
+def update_state(obj, state):
+    patch = [
+        dict(op="test", path="/metadata/resourceVersion", value=obj["metadata"]["resourceVersion"]),
+        dict(op="replace", path="/data/state", value=state),
+    ]
+    kube("patch", "configmap", obj["metadata"]["name"], "-n", AUTHZ,
+         "--type=json", "-p", json.dumps(patch))
+
+
+def perform(action, username=None, preview=False, ha_hosts=None, ha_verified=False):
+    require(not ha_verified or (ha_hosts and action == "add"), "invalid HA attestation")
+    require(not ha_hosts or action in ("add", "check"), "HA hosts only for add/check")
+    pair = ha_pair(ha_hosts) if ha_hosts else None
+    if pair and action == "add":
+        require(ha_verified, "confirm successful host-trust check on BOTH peers first")
+    if action == "list":
+        for obj in sorted(kube("get", "configmaps", "-n", AUTHZ)["items"],
+                          key=lambda o: o["metadata"]["name"]):
+            d = obj.get("data", {})
+            print(obj["metadata"]["name"], d.get("state", "invalid"),
+                  d.get("uid", "?"), d.get("gid", "?"))
+        return
+    require(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,53}", username or "") and
+            not username.endswith("-") and username not in ("root", "user", "nobody"),
+            "invalid or reserved tenant")
+    current = get("configmap", username, AUTHZ)
+    if action == "disable":
+        require(current and current["data"].get("user") == username and
+                current["data"].get("state") in ("enabled", "draining"),
+                "no valid grant to drain")
+        print("Drain", username, "(retain namespace/RBAC/account for existing Job cleanup)")
+        if not preview and current["data"]["state"] != "draining":
+            update_state(current, "draining")
+        return
+    expected = dict(grant_data(username))
+    if pair:
+        check_local_trust(username, pair)
+    if current:
+        data = current.get("data", {})
+        require(all(data.get(k) == v for k, v in expected.items() if k != "state") and
+                data.get("state") in ("enabled", "draining"), "grant identity changed; manual review")
+        if action == "check":
+            require(not pair or data.get("haHosts") == pair, "HA attestation missing or changed")
+            print("Grant", username, data["state"], "matches namespace UID, NSS and four RBAC objects",
+                  "HA="+data["haHosts"] if "haHosts" in data else "")
+            return
+        require(data["state"] == "enabled", "draining grant requires explicit site administrator review")
+        if pair and data.get("haHosts") != pair:
+            require(not data.get("haHosts"), "existing HA host pair differs; drain and review")
+            if not preview:
+                patch = [
+                    dict(op="test", path="/metadata/resourceVersion", value=current["metadata"]["resourceVersion"]),
+                    dict(op="add", path="/data/haHosts", value=pair),
+                ]
+                kube("patch", "configmap", username, "-n", AUTHZ, "--type=json", "-p", json.dumps(patch))
+            print("Approved native HA support:", username, pair)
+        else:
+            print("Existing enabled grant. No changes.")
+        return
+    require(action == "add", "missing administrator grant")
+    if pair:
+        expected["haHosts"] = pair
+    print("Grant", username, "matches namespace UID and local NSS. No JWT or restart.",
+          "HA="+pair if pair else "")
+    if not preview:
+        kube("create", "-f", "-", obj=dict(apiVersion="v1", kind="ConfigMap",
+             metadata=dict(name=username, namespace=AUTHZ), data=expected))
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("action", choices=("add", "check", "disable", "list"))
+    p.add_argument("user", nargs="?")
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--ha-hosts", help="exact co-located PBS HA host pair")
+    p.add_argument("--ha-verified", action="store_true",
+                   help="administrator attests matching UID/GID and ALLOW matrix on both hosts")
+    a = p.parse_args()
+    require(os.geteuid() == 0, "site administrator only")
+    require(not a.dry_run or a.action in ("add", "disable"), "invalid dry-run")
+    os.umask(0o077)
+    perform(a.action, a.user, a.dry_run, a.ha_hosts, a.ha_verified)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Stop as e:
+        sys.exit("STOP: " + str(e))
+    except Exception as e:
+        sys.exit("STOP: " + type(e).__name__ + " (check API access and site provisioning)")

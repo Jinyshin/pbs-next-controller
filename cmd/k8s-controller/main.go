@@ -5,13 +5,13 @@ import (
 	"flag"
 	"log"
 	"os"
-	"path/filepath"
 	"strconv"
 	"sync"
 	"time"
 
 	"pbs-next-controller/internal/config"
 	"pbs-next-controller/internal/controller"
+	"pbs-next-controller/internal/pbs"
 	"pbs-next-controller/internal/pbs/cli"
 	"pbs-next-controller/internal/pbs/graphql"
 
@@ -115,47 +115,26 @@ func main() {
 		log.Fatal(err)
 	}
 
-	tokens, err := config.LoadTenantTokens()
-	if err != nil {
-		log.Fatal(err)
+	// Build identity-scoped clients only when a Pod needs PBS. No startup
+	// file enumeration, per-user informer, or tenant transport allocation.
+	tenants := &controller.DynamicTenantSource{
+		Client: func(user string) pbs.JobClient {
+			return jobs.WithTokenSource(func(ctx context.Context) (string, error) {
+				if err := ctx.Err(); err != nil {
+					return "", err
+				}
+				return config.ReadTenantToken(user)
+			})
+		},
+		Ready: func(ctx context.Context, user string) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			_, err := config.ReadTenantToken(user)
+			return err
+		},
 	}
-
-	tenants := make(map[string]controller.Tenant)
-	namespaces := map[string]cache.Config{
-		controller.Namespace:     {},
-		controller.UserNamespace: {},
-	}
-
-	for user, token := range tokens {
-		namespace := "pbs-next-" + user
-
-		tenantJobs, err := graphql.NewFailoverClient(
-			cfg.Endpoint,
-			cfg.SecondaryEndpoint,
-			token,
-			cfg.CA,
-			15*time.Second,
-			local,
-			cfg.TLSServerName,
-		)
-		if err != nil {
-			log.Fatalf("initialize PBS client for %s: %v", user, err)
-		}
-
-		if err := tenantJobs.SetTokenFile(
-			filepath.Join(config.TenantDir, user+".jwt"),
-		); err != nil {
-			log.Fatalf("configure PBS token file for %s: %v", user, err)
-		}
-
-		tenants[namespace] = controller.Tenant{
-			Owner: user,
-			Jobs:  tenantJobs,
-		}
-
-		namespaces[namespace] = cache.Config{}
-		log.Printf("Registered tenant: namespace=%s owner=%s", namespace, user)
-	}
+	log.Print("Dynamic tenant routing enabled")
 
 	// Kubernetes Controller Manager
 	mgr, err := ctrl.NewManager(kubeConfig, ctrl.Options{
@@ -169,7 +148,9 @@ func main() {
 		RenewDeadline:                 &renewDeadline,
 		RetryPeriod:                   &retryPeriod,
 		Cache: cache.Options{
-			DefaultNamespaces: namespaces,
+			// Existing inventory RBAC permits cluster-wide read/watch.
+			// Namespace-scoped write permissions remain unchanged.
+			DefaultTransform: cache.TransformStripManagedFields(),
 		},
 		Metrics: metricsserver.Options{
 			BindAddress: "0",
@@ -179,10 +160,47 @@ func main() {
 		log.Fatal(err)
 	}
 
+	// Opt in only after the site has provisioned the admin-only grants and
+	// RBAC on both peers. File-based mode remains unchanged until then.
+	if raw, ok := os.LookupEnv("PBS_TENANT_JIT_ENABLED"); ok {
+		enabled, err := strconv.ParseBool(raw)
+		if err != nil {
+			log.Fatal("invalid PBS_TENANT_JIT_ENABLED")
+		}
+		if enabled {
+			if !workloadEnabled {
+				log.Fatal("JIT tenant authentication requires workload identity validation")
+			}
+			haHosts, err := config.TenantHAHosts(cfg.Endpoint, cfg.SecondaryEndpoint)
+			if err != nil {
+				log.Fatal(err)
+			}
+			provider, err := config.NewTenantJIT(mgr.GetAPIReader(), binDir,
+				os.Getenv("PBS_TENANT_JIT_KEY_DIR"), os.Getenv("PBS_TENANT_JIT_REQUIRED_MOUNT"), haHosts)
+			if err != nil {
+				log.Fatal(err)
+			}
+			scoped := func(user string, submit bool) pbs.JobClient {
+				return jobs.WithTokenSource(func(ctx context.Context) (string, error) {
+					return provider.Token(ctx, user, submit)
+				})
+			}
+			tenants = &controller.DynamicTenantSource{
+				Client:       func(user string) pbs.JobClient { return scoped(user, false) },
+				SubmitClient: func(user string) pbs.JobClient { return scoped(user, true) },
+				Ready: func(ctx context.Context, user string) error {
+					_, err := provider.Token(ctx, user, true)
+					return err
+				},
+			}
+			log.Print("JIT tenant authentication enabled")
+		}
+	}
+
 	reconciler := &controller.PodReconciler{
 		WorkloadTypeEnabled: workloadEnabled,
 		PlaceholderOwner:    *owner,
-		Tenants:             tenants,
+		DynamicTenants:      tenants,
 		SyncLock:            &syncLock,
 		Client:              mgr.GetClient(),
 		Reader:              mgr.GetAPIReader(),

@@ -17,6 +17,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 )
 
@@ -39,6 +40,7 @@ type PodReconciler struct {
 	SyncLock            *sync.Mutex
 	PlaceholderOwner    string
 	Tenants             map[string]Tenant
+	DynamicTenants      *DynamicTenantSource
 	client.Client
 	Reader     client.Reader
 	Jobs       pbs.JobClient
@@ -98,6 +100,17 @@ func (r *PodReconciler) Reconcile(
 
 	id := pbs.JobID(pod.Annotations[JobIDKey])
 	intent := pod.Annotations[IntentKey]
+
+	// An unprovisioned or temporarily unavailable tenant stays gated with
+	// no submit intent or PBS calls. Only waiting Pods retry; no user scan.
+	// Never short-circuit recovery or finalizer handling on a token failure.
+	if id == "" && intent == "" && hasGate(pod) && pod.Spec.NodeName == "" &&
+		pod.DeletionTimestamp == nil && !terminal(pod) {
+		if err := r.tenantReady(ctx, pod.Namespace); err != nil {
+			logger.V(1).Info("Waiting for PBS tenant credential", "namespace", pod.Namespace, "reason", err.Error())
+			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+		}
+	}
 
 	if r.HA != nil {
 		if _, err := r.HA.Check(ctx); err != nil {
@@ -276,6 +289,10 @@ func (r *PodReconciler) Reconcile(
 			return ctrl.Result{}, nil
 		}
 
+		jobs, err := r.submitJobsFor(pod.Namespace)
+		if err != nil {
+			return ctrl.Result{}, err
+		}
 		before := pod.DeepCopy()
 
 		if pod.Annotations == nil {
@@ -306,7 +323,7 @@ func (r *PodReconciler) Reconcile(
 		if r.WorkloadTypeEnabled {
 			request.WorkloadType = pbs.WorkloadK8s
 		}
-		id, err = r.tenantFor(pod.Namespace).Jobs.SubmitJob(ctx, request)
+		id, err = jobs.SubmitJob(ctx, request)
 		if err != nil {
 			// Only explicit proof of non-acceptance allows another submission.
 			if id == "" && !errors.Is(err, pbs.ErrUncertain) &&
@@ -565,10 +582,27 @@ func (r *PodReconciler) save(
 func (r *PodReconciler) SetupWithManager(
 	mgr ctrl.Manager,
 ) error {
+	if r.DynamicTenants != nil && (r.DynamicTenants.Client == nil || r.DynamicTenants.Ready == nil) {
+		return fmt.Errorf("dynamic tenant source must configure Client and Ready")
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&corev1.Pod{}).
-		WithEventFilter(predicate.Funcs{UpdateFunc: shouldReconcileUpdate}).
+		WithEventFilter(r.podEventFilter()).
 		Complete(r)
+}
+
+// Watch all namespaces using the existing read-only inventory permission,
+// but enqueue only managed workloads. Keep finalizer-bearing Pods visible
+// even when their label or credential disappears.
+func (r *PodReconciler) podEventFilter() predicate.Funcs {
+	return predicate.Funcs{
+		CreateFunc:  func(e event.CreateEvent) bool { return r.managedPod(e.Object) },
+		DeleteFunc:  func(e event.DeleteEvent) bool { return r.managedPod(e.Object) },
+		GenericFunc: func(e event.GenericEvent) bool { return r.managedPod(e.Object) },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return (r.managedPod(e.ObjectOld) || r.managedPod(e.ObjectNew)) && shouldReconcileUpdate(e)
+		},
+	}
 }
 
 // Always bind the placeholder to this Pod. Only the sharing group is optional.
@@ -583,6 +617,6 @@ func (r *PodReconciler) matchesIdentity(p *corev1.Pod, a pbs.AllocationResult) b
 }
 
 func (r *PodReconciler) matchesOwnerAndName(p *corev1.Pod, a pbs.AllocationResult) bool {
-	return a.Owner != "" && a.Owner == r.tenantFor(p.Namespace).Owner &&
+	return a.Owner != "" && a.Owner == r.tenantOwner(p.Namespace) &&
 		a.Name == "pn-"+strings.ReplaceAll(string(p.UID), "-", "")
 }

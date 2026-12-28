@@ -189,7 +189,7 @@ func assertSubmissionAfterSync(t *testing.T, s ResourceSync) {
 		t.Fatal(err)
 	}
 	jobs := &syncJobs{}
-	r := PodReconciler{Client: c, Reader: c, Jobs: jobs, Allocation: gateAllocationReader{pending: true}}
+	r := PodReconciler{Client: c, Reader: c, Jobs: jobs, PlaceholderOwner: "pbsworks", Allocation: gateAllocationReader{pending: true}}
 	key := client.ObjectKeyFromObject(p)
 	for i := 0; i < 2; i++ {
 		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key}); err != nil {

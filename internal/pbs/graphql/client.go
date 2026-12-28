@@ -26,6 +26,7 @@ type Client struct {
 	resolveEndpoint func(context.Context) (string, error)
 	token           string
 	tokenFile       string
+	tokenSource     func(context.Context) (string, error)
 	http            *http.Client
 }
 
@@ -89,8 +90,32 @@ func readTokenFile(path string) (string, error) {
 	return token, nil
 }
 
-func (c *Client) currentToken() (string, error) {
+// WithTokenSource creates an identity-scoped client without loading a token.
+// The HTTP connection pool and active-server resolver are shared; credentials
+// are not. Callers must bind the source to one trusted PBS identity.
+func (c *Client) WithTokenSource(source func(context.Context) (string, error)) *Client {
+	scoped := *c
+	scoped.token = ""
+	scoped.tokenFile = ""
+	scoped.tokenSource = source
+	return &scoped
+}
+
+func (c *Client) currentToken(ctx context.Context) (string, error) {
+	if c.tokenSource != nil {
+		token, err := c.tokenSource(ctx)
+		if err != nil {
+			return "", err
+		}
+		if token == "" || strings.ContainsAny(token, " \r\n\t") {
+			return "", errors.New("invalid PBS token from source")
+		}
+		return token, nil
+	}
 	if c.tokenFile == "" {
+		if c.token == "" {
+			return "", errors.New("no PBS credential configured")
+		}
 		return c.token, nil
 	}
 	return readTokenFile(c.tokenFile)
@@ -106,9 +131,21 @@ type envelope struct {
 }
 
 func (c *Client) Execute(ctx context.Context, operationName, query string, variables any, result any) error {
+	return c.execute(ctx, operationName, query, variables, result, nil)
+}
+
+// tokenUsed is request-local and enables redaction of decoded PBS payload
+// errors with the exact credential sent, including after token rotation.
+func (c *Client) execute(ctx context.Context, operationName, query string, variables any, result any, tokenUsed *string) error {
 	body, err := json.Marshal(map[string]any{"operationName": operationName, "query": query, "variables": variables})
 	if err != nil {
 		return fmt.Errorf("%w: %s encode request: %w", pbs.ErrNotStarted, operationName, err)
+	}
+	// A missing or invalid credential must be a pre-send failure. Do not
+	// query PBS HA state or construct a mutation with another identity.
+	token, err := c.currentToken(ctx)
+	if err != nil {
+		return fmt.Errorf("%w: %w", pbs.ErrNotStarted, err)
 	}
 	endpoint := c.endpoint
 	if c.resolveEndpoint != nil {
@@ -123,11 +160,10 @@ func (c *Client) Execute(ctx context.Context, operationName, query string, varia
 		return fmt.Errorf("%w: %s build request: %w", pbs.ErrNotStarted, operationName, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	token, err := c.currentToken()
-	if err != nil {
-		return fmt.Errorf("%w: %w", pbs.ErrNotStarted, err)
-	}
 	req.Header.Set("Authorization", "Bearer "+token)
+	if tokenUsed != nil {
+		*tokenUsed = token
+	}
 	mutation := operationName == "SubmitJob" || operationName == "DeleteJob"
 	var sent atomic.Bool
 	if mutation {

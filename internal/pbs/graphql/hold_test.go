@@ -78,3 +78,32 @@ func TestWorkloadResources(t *testing.T) {
 		t.Fatal("unexpected type accepted")
 	}
 }
+
+func TestPlaceholderOutputPolicy(t *testing.T) {
+	for _, typ := range []string{"", pbs.WorkloadK8s} {
+		for _, hold := range []bool{false, true} {
+			req := exampleRequest()
+			req.WorkloadType = typ
+			if hold {
+				req.HoldUntilReleased = true
+				req.SleepSeconds = 0
+				req.WalltimeSeconds = 0
+			}
+			if err := req.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			input := buildSubmitInput(req)
+			for _, key := range []string{"keepFiles", "privateJobDir"} {
+				value, present := input[key]
+				if present != hold || (hold && value != true) {
+					t.Errorf("hold=%t type=%q: %s=%v (present=%t)", hold, typ, key, value, present)
+				}
+			}
+			for _, key := range []string{"outputPath", "errorPath", "stageOut"} {
+				if _, ok := input[key]; ok {
+					t.Errorf("unexpected %s in submission", key)
+				}
+			}
+		}
+	}
+}
