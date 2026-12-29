@@ -160,6 +160,8 @@ def perform(action, username=None, preview=False, ha_hosts=None, ha_verified=Fal
     if action == "list":
         for obj in sorted(kube("get", "configmaps", "-n", AUTHZ)["items"],
                           key=lambda o: o["metadata"]["name"]):
+            if obj["metadata"]["name"] == "kube-root-ca.crt":
+                continue
             d = obj.get("data", {})
             print(obj["metadata"]["name"], d.get("state", "invalid"),
                   d.get("uid", "?"), d.get("gid", "?"))
@@ -233,13 +235,75 @@ def verify_tenant_labels(live, expected_uid, labels):
             "namespace identity missing or changed, review labels before provisioning")
 
 
-def provision(user, uid, gid, subject, namespace_uid, preview, hosts, verified, flat):
+# The unprivileged collector uses the caller's existing SSH configuration.
+# The privileged provisioner never starts SSH or accepts a request from a tenant.
+NSS_QUERY = """import pwd,socket,sys
+p=pwd.getpwnam(sys.argv[1])
+b=pwd.getpwuid(p.pw_uid)
+if not (p.pw_name==b.pw_name==sys.argv[1] and p.pw_gid==b.pw_gid):
+    sys.exit(1)
+print(socket.gethostname().split('.')[0],p.pw_name,p.pw_uid,p.pw_gid)
+"""
+
+
+def collect(user, nodes):
+    import shlex
+    require(os.geteuid() != 0, "collect as the unprivileged site operator")
+    expected = (nodes or "").split(",")
+    require(len(set(expected)) == len(expected) and all(
+        re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", h) for h in expected),
+        "provide unique short hostnames")
+    uid, gid = identity(user)
+    local = socket.gethostname().split(".")[0]
+    require(local in expected, "include the local hostname")
+    query = ["/usr/bin/python3", "-I", "-B", "-c", NSS_QUERY, user]
+    lines = []
+    for host in expected:
+        cmd = query if host == local else [
+            "/usr/bin/ssh", "-nT", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+            "-oConnectTimeout=5", "-oClearAllForwardings=yes", "-oForwardAgent=no",
+            host, shlex.join(query)]
+        try:
+            result = subprocess.run(cmd, capture_output=True, timeout=12, text=True)
+        except (OSError, subprocess.TimeoutExpired):
+            raise Stop("SSH or NSS lookup unavailable on " + host)
+        require(result.returncode == 0, "check SSH, Python and NSS on " + host)
+        require(result.stdout.split() == [host, user, uid, gid],
+                "hostname or account mismatch on " + host)
+        lines.append(" ".join([host, user, uid, gid]))
+    print("\n".join(lines))
+
+
+def verify_nodes(nodes, user, uid, gid, pair, stream):
+    """Trusted admin input only. One line per node: hostname username uid gid."""
+    expected = nodes.split(",")
+    require(len(expected) == len(set(expected)) and
+            all(re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,252}", n) for n in expected)
+            and set(pair.split(",")).issubset(expected), "invalid inventory or missing HA host")
+    local = socket.gethostname().lower().rstrip(".")
+    require(local in expected or local.split(".")[0] in expected, "local host missing")
+    seen = set()
+    for line in stream:
+        fields = line.split()
+        require(len(fields) == 4, "expected hostname username uid gid per line")
+        host = fields[0]
+        require(host in expected and host not in seen, "unexpected or repeated node in account report")
+        require(fields[1:] == [user, uid, gid], "username, UID or primary GID differs on " + host)
+        seen.add(host)
+    missing = sorted(set(expected) - seen)
+    require(not missing, "missing account report from " + ",".join(missing))
+    print("PASS approved inventory", user, uid, gid, len(seen), "nodes")
+
+
+def provision(user, uid, gid, subject, namespace_uid, preview, hosts, verified, flat, nodes=None):
     """Root-only entry point for a trusted site provisioning event."""
     require(subject == user and uid and gid and identity(user) == (uid, gid),
             "approved Kubernetes subject or NSS identity mismatch")
     require(bool(hosts) != bool(flat) and bool(hosts) == verified,
             "choose verified native HA or live flatuid HA")
     pair = ha_pair(hosts or flat)
+    if nodes is not None:
+        verify_nodes(nodes, user, uid, gid, pair, sys.stdin)
     ns = "pbs-next-" + user
     labels = tenant_labels(uid, gid)
     live = get("namespace", ns)
@@ -299,7 +363,7 @@ def provision(user, uid, gid, subject, namespace_uid, preview, hosts, verified, 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("action", choices=("add", "check", "disable", "list", "provision"))
+    p.add_argument("action", choices=("add", "check", "disable", "list", "provision", "collect"))
     p.add_argument("user", nargs="?")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--flatuid-hosts", help="approved pair with live PBS flatuid enabled")
@@ -310,13 +374,16 @@ def main():
     p.add_argument("--gid")
     p.add_argument("--subject", help="site-verified Kubernetes username")
     p.add_argument("--namespace-uid", help="required when reusing an existing namespace")
+    p.add_argument("--nodes", help="approved comma-separated inventory. Read trusted hostname username uid gid lines from stdin")
     a = p.parse_args()
+    if a.action == "collect":
+        return collect(a.user, a.nodes)
     require(os.geteuid() == 0, "site administrator only")
     if a.action == "provision":
         os.umask(0o077)
         return provision(a.user, a.uid, a.gid, a.subject, a.namespace_uid, a.dry_run,
-                         a.ha_hosts, a.ha_verified, a.flatuid_hosts)
-    require(not any(x is not None for x in (a.uid, a.gid, a.subject, a.namespace_uid)),
+                         a.ha_hosts, a.ha_verified, a.flatuid_hosts, a.nodes)
+    require(not any(x is not None for x in (a.uid, a.gid, a.subject, a.namespace_uid, a.nodes)),
             "identity arguments require provision")
     require(not a.dry_run or a.action in ("add", "disable"), "invalid dry-run")
     os.umask(0o077)

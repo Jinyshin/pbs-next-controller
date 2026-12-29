@@ -1,5 +1,6 @@
 """Offline administrator adapter tests; never touch a real Kubernetes API."""
 import copy
+import io
 import importlib.machinery
 import importlib.util
 import unittest
@@ -158,6 +159,43 @@ class Provision(unittest.TestCase):
         args = dict(user="alice", uid="2001", gid="2001", subject="alice", namespace_uid=None,
                     preview=False, hosts=None, verified=False, flat="master,second")
         app.provision(**dict(args, **opts))
+
+    @patch.object(app.socket, "gethostname", return_value="master")
+    def test_inventory(self, _):
+        nodes = "master,second,worker01"
+        lines = ["%s alice 2001 2001" % h for h in nodes.split(",")]
+        for report in (lines[:-1], lines + [lines[1]], lines + ["bad alice 2001 2001"],
+                       lines[:2]+["worker01 bob 2001 2001"], lines[:2]+["worker01 alice 2002 2001"],
+                       lines[:2]+["worker01 alice 2001 2002"], [], ["broken"]):
+            with patch.object(app.sys, "stdin", io.StringIO("\n".join(report))), self.assertRaises(app.Stop):
+                self.event(nodes=nodes)
+            self.assertFalse(self.calls)
+        for invalid in ("master,worker01", "master,second,master", "master,second,"):
+            with patch.object(app.sys, "stdin", io.StringIO("")), self.assertRaises(app.Stop):
+                self.event(nodes=invalid)
+        with patch.object(app.sys, "stdin", io.StringIO("\n".join(reversed(lines)))):
+            self.event(nodes=nodes, preview=True)
+        self.assertFalse(self.calls)
+        with patch.object(app.sys, "stdin", io.StringIO("\n".join(lines))):
+            self.event(nodes=nodes)
+        self.assertEqual(self.calls[-1], "configmap")
+
+    @patch.object(app.os, "geteuid", return_value=1000)
+    @patch.object(app.socket, "gethostname", return_value="master")
+    def test_collect(self, *_):
+        from types import SimpleNamespace
+        def answer(cmd, **kwargs):
+            host = "master" if cmd[0].endswith("python3") else cmd[-2]
+            if host != "master":
+                self.assertIn("-oStrictHostKeyChecking=yes", cmd)
+                self.assertIn("-oBatchMode=yes", cmd)
+            return SimpleNamespace(returncode=0, stdout=host+" alice 2001 2001")
+        with patch.object(app.subprocess, "run", side_effect=answer), patch("sys.stdout", new_callable=io.StringIO) as out:
+            app.collect("alice", "master,second")
+            self.assertEqual(out.getvalue(), "master alice 2001 2001\nsecond alice 2001 2001\n")
+        for reply in (SimpleNamespace(returncode=1), SimpleNamespace(returncode=0, stdout="other alice 2001 2001")):
+            with patch.object(app.subprocess, "run", return_value=reply), self.assertRaises(app.Stop):
+                app.collect("alice", "master,second")
 
     def test_fresh_then_replay(self):
         self.event(preview=True)
