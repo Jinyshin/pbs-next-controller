@@ -172,6 +172,38 @@ class Provision(unittest.TestCase):
         with self.assertRaises(app.Stop):
             self.event(namespace_uid="ns-id")
 
+    def test_distinct_primary_group(self):
+        self.identity.return_value = ("2001", "3001")
+        self.event(gid="3001")
+        labels = self.db["namespace", "pbs-next-alice", None]["metadata"]["labels"]
+        self.assertEqual(labels["pbs-next.io/identity"], "enforced")
+        self.assertEqual(labels["pbs-next.io/uid"], "2001")
+        self.assertEqual(labels["pbs-next.io/gid"], "3001")
+        self.assertEqual(labels["pod-security.kubernetes.io/enforce"], "restricted")
+
+    def test_missing_or_changed_labels_do_not_repair_existing_namespace(self):
+        self.event()
+        self.calls.clear()
+        labels = self.db["namespace", "pbs-next-alice", None]["metadata"]["labels"]
+        for key in ("pbs-next.io/identity", "pbs-next.io/uid", "pbs-next.io/gid"):
+            original = labels.pop(key)
+            with self.assertRaises(app.Stop):
+                self.event(namespace_uid="ns-id")
+            labels[key] = "9999"
+            with self.assertRaises(app.Stop):
+                self.event(namespace_uid="ns-id", preview=True)
+            labels[key] = original
+        self.assertFalse(self.calls)
+
+    def test_label_changed_before_grant(self):
+        def drift(pair):
+            if self.calls:
+                self.db["namespace", "pbs-next-alice", None]["metadata"]["labels"]["pbs-next.io/uid"] = "3002"
+        self.check_flatuid.side_effect = drift
+        with self.assertRaises(app.Stop):
+            self.event()
+        self.assertNotIn("configmap", self.calls)
+
     def test_existing_native(self):
         self.event()
         del self.db["configmap", "alice", app.AUTHZ]

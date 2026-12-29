@@ -1,0 +1,113 @@
+# Opt in only after matching namespace UID, user and POSIX IDs against the live grant.
+# Keep namespace label writes admin-only. Install validation before defaulting.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: pbs-next-tenant-identity
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        pbs-next.io/identity: enforced
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE"]
+      resources: ["pods"]
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["UPDATE"]
+      resources: ["pods/ephemeralcontainers"]
+  matchConditions:
+  - name: tenant
+    expression: "request.namespace.startsWith('pbs-next-')"
+  variables:
+  - name: uid
+    expression: "int(namespaceObject.metadata.labels['pbs-next.io/uid'])"
+  - name: gid
+    expression: "int(namespaceObject.metadata.labels['pbs-next.io/gid'])"
+  validations:
+  - expression: >-
+      variables.uid > 0 && variables.gid > 0 &&
+      has(object.spec.securityContext) &&
+      has(object.spec.securityContext.runAsUser) &&
+      object.spec.securityContext.runAsUser == variables.uid &&
+      has(object.spec.securityContext.runAsGroup) &&
+      object.spec.securityContext.runAsGroup == variables.gid
+    message: "PBS identity mismatch at Pod level"
+  - expression: >-
+      has(object.spec.securityContext) &&
+      has(object.spec.securityContext.supplementalGroupsPolicy) &&
+      object.spec.securityContext.supplementalGroupsPolicy == 'Strict' &&
+      (!has(object.spec.securityContext.fsGroup) || object.spec.securityContext.fsGroup == variables.gid) &&
+      (!has(object.spec.securityContext.supplementalGroups) ||
+       object.spec.securityContext.supplementalGroups.all(g, g == variables.gid))
+    message: "PBS identity requires Strict groups and the tenant GID"
+  - expression: >-
+      !has(object.spec.containers) ||
+      object.spec.containers.all(c, !has(c.securityContext) ||
+        ((!has(c.securityContext.runAsUser) || c.securityContext.runAsUser == variables.uid) &&
+         (!has(c.securityContext.runAsGroup) || c.securityContext.runAsGroup == variables.gid)))
+    message: "PBS identity mismatch in containers"
+  - expression: >-
+      !has(object.spec.initContainers) ||
+      object.spec.initContainers.all(c, !has(c.securityContext) ||
+        ((!has(c.securityContext.runAsUser) || c.securityContext.runAsUser == variables.uid) &&
+         (!has(c.securityContext.runAsGroup) || c.securityContext.runAsGroup == variables.gid)))
+    message: "PBS identity mismatch in initContainers"
+  - expression: >-
+      !has(object.spec.ephemeralContainers) ||
+      object.spec.ephemeralContainers.all(c, !has(c.securityContext) ||
+        ((!has(c.securityContext.runAsUser) || c.securityContext.runAsUser == variables.uid) &&
+         (!has(c.securityContext.runAsGroup) || c.securityContext.runAsGroup == variables.gid)))
+    message: "PBS identity mismatch in ephemeralContainers"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: pbs-next-tenant-identity
+spec:
+  policyName: pbs-next-tenant-identity
+  validationActions: [Deny]
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: pbs-next-tenant-identity
+spec:
+  failurePolicy: Fail
+  reinvocationPolicy: Never
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        pbs-next.io/identity: enforced
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE"]
+      resources: ["pods"]
+  matchConditions:
+  - name: tenant
+    expression: "request.namespace.startsWith('pbs-next-')"
+  mutations:
+  - patchType: JSONPatch
+    jsonPatch:
+      expression: >-
+        (has(object.spec.securityContext) ? [] :
+          [JSONPatch{op:'add', path:'/spec/securityContext', value:Object.spec.securityContext{}}]) +
+        (has(object.spec.securityContext) && has(object.spec.securityContext.runAsUser) ? [] :
+          [JSONPatch{op:'add', path:'/spec/securityContext/runAsUser',
+            value:int(namespaceObject.metadata.labels['pbs-next.io/uid'])}]) +
+        (has(object.spec.securityContext) && has(object.spec.securityContext.runAsGroup) ? [] :
+          [JSONPatch{op:'add', path:'/spec/securityContext/runAsGroup',
+            value:int(namespaceObject.metadata.labels['pbs-next.io/gid'])}]) +
+        (has(object.spec.securityContext) && has(object.spec.securityContext.supplementalGroupsPolicy) ? [] :
+          [JSONPatch{op:'add', path:'/spec/securityContext/supplementalGroupsPolicy', value:'Strict'}])
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: pbs-next-tenant-identity
+spec:
+  policyName: pbs-next-tenant-identity

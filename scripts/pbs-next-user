@@ -220,6 +220,19 @@ def perform(action, username=None, preview=False, ha_hosts=None, ha_verified=Fal
              metadata=dict(name=username, namespace=AUTHZ), data=expected))
 
 
+def tenant_labels(uid, gid):
+    return {"pod-security.kubernetes.io/enforce": "restricted",
+            "pbs-next.io/identity": "enforced", "pbs-next.io/uid": uid, "pbs-next.io/gid": gid}
+
+
+def verify_tenant_labels(live, expected_uid, labels):
+    meta = (live or {}).get("metadata", {})
+    require(meta.get("uid") == expected_uid and not meta.get("deletionTimestamp") and
+            live.get("status", {}).get("phase") == "Active" and
+            all(meta.get("labels", {}).get(k) == v for k, v in labels.items()),
+            "namespace identity missing or changed, review labels before provisioning")
+
+
 def provision(user, uid, gid, subject, namespace_uid, preview, hosts, verified, flat):
     """Root-only entry point for a trusted site provisioning event."""
     require(subject == user and uid and gid and identity(user) == (uid, gid),
@@ -228,11 +241,13 @@ def provision(user, uid, gid, subject, namespace_uid, preview, hosts, verified, 
             "choose verified native HA or live flatuid HA")
     pair = ha_pair(hosts or flat)
     ns = "pbs-next-" + user
+    labels = tenant_labels(uid, gid)
     live = get("namespace", ns)
     current = get("configmap", user, AUTHZ)
     if live:
         require(namespace_uid and namespace_uid == live["metadata"]["uid"],
                 "existing namespace requires its approved UID")
+        verify_tenant_labels(live, namespace_uid, labels)
         data = grant_data(user)
         require(data["namespaceUID"] == namespace_uid and
                 (data["uid"], data["gid"]) == (uid, gid), "identity changed")
@@ -251,12 +266,12 @@ def provision(user, uid, gid, subject, namespace_uid, preview, hosts, verified, 
         print("Existing enabled grant matches. No changes.")
         return
     if preview:
-        print("PLAN", ns, "reuse verified RBAC" if live else "create restricted namespace and four RBAC objects",
+        print("PLAN", ns, "reuse verified RBAC" if live else "create restricted namespace with enforced UID/GID and four RBAC objects",
               "then create grant", policy, pair, "No changes.")
         return
     if not live:
         result = kube("create", "-f", "-", obj=dict(apiVersion="v1", kind="Namespace",
-            metadata=dict(name=ns, labels={"pod-security.kubernetes.io/enforce": "restricted"})))
+            metadata=dict(name=ns, labels=labels.copy())))
         namespace_uid = result["metadata"]["uid"]
         print("Created", ns, namespace_uid, "Inspect any incomplete setup before retrying.", flush=True)
         subjects = {CONTROLLER: dict(kind="ServiceAccount", name=CONTROLLER, namespace="pbs-next"),
@@ -265,11 +280,7 @@ def provision(user, uid, gid, subject, namespace_uid, preview, hosts, verified, 
             for kind, fields in (("Role", dict(rules=rules)),
                                  ("RoleBinding", expected_binding(role, subjects[role]))):
                 now = get("namespace", ns)
-                require(now and now["metadata"]["uid"] == namespace_uid and
-                        now.get("status", {}).get("phase") == "Active" and
-                        not now["metadata"].get("deletionTimestamp") and
-                        now["metadata"].get("labels", {}).get("pod-security.kubernetes.io/enforce") == "restricted",
-                        "namespace changed during provisioning")
+                verify_tenant_labels(now, namespace_uid, labels)
                 kube("create", "-f", "-", obj=dict(apiVersion=GROUP + "/v1", kind=kind,
                      metadata=dict(name=role, namespace=ns), **fields))
     data = grant_data(user)
@@ -279,6 +290,7 @@ def provision(user, uid, gid, subject, namespace_uid, preview, hosts, verified, 
         check_local_trust(user, pair)
     else:
         check_flatuid(pair)
+    verify_tenant_labels(get("namespace", ns), namespace_uid, labels)
     data[policy] = pair
     kube("create", "-f", "-", obj=dict(apiVersion="v1", kind="ConfigMap",
          metadata=dict(name=user, namespace=AUTHZ), data=data))
