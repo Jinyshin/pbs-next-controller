@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
+	"strings"
+	"time"
 
 	"pbs-next-controller/internal/pbs"
 
@@ -11,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	resourcehelper "k8s.io/component-helpers/resource"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 type syncMode int
@@ -60,9 +64,16 @@ func (s ResourceSync) track(ctx context.Context, mode syncMode) error {
 	if len(vnodes) == 0 {
 		return fmt.Errorf("no managed PBS vnodes")
 	}
-	// 모든 Namespace의 Pod 조회
-	pods, err := s.Kube.CoreV1().Pods("").
-		List(ctx, metav1.ListOptions{})
+	var pods *corev1.PodList
+	if mode == preview && s.PreviewCache != nil {
+		pods = &corev1.PodList{}
+		err = s.PreviewCache.List(ctx, pods)
+	} else {
+		if s.Kube == nil {
+			return errors.New("direct Kubernetes client required for live inventory")
+		}
+		pods, err = s.Kube.CoreV1().Pods("").List(ctx, metav1.ListOptions{})
+	}
 	if err != nil {
 		return err
 	}
@@ -97,17 +108,29 @@ func (s ResourceSync) track(ctx context.Context, mode syncMode) error {
 	var failures error
 	changes := []pbs.NodeUpdate{}
 
-	fmt.Printf("%-12s %10s %10s %10s %10s %10s %10s %10s\n",
+	var table strings.Builder
+	if mode == preview && s.report != nil {
+		// PBS can return the same nodes in a different order.
+		vnodes = append([]pbs.VNode(nil), vnodes...)
+		sort.Slice(vnodes, func(i, j int) bool { return vnodes[i].Name < vnodes[j].Name })
+	}
+	fmt.Fprintf(&table, "%-12s %10s %10s %10s %10s %10s %10s %10s\n",
 		"NODE", "ALLOC(m)", "NORMAL(m)", "MANAGED(m)",
 		"PBS_TOTAL", "PBS_USED", "K8S_CAP", "PBS_FREE")
 
 	for _, vnode := range vnodes {
 		if !vnode.IsHealthy() {
-			fmt.Printf("[SYNC] Skipping offline vnode %s\n", vnode.Name)
+			fmt.Fprintf(&table, "[SYNC] Skipping offline vnode %s\n", vnode.Name)
 			continue
 		}
 
-		node, err := s.Kube.CoreV1().Nodes().Get(ctx, vnode.Worker, metav1.GetOptions{})
+		var node *corev1.Node
+		if mode == preview && s.PreviewCache != nil {
+			node = &corev1.Node{}
+			err = s.PreviewCache.Get(ctx, client.ObjectKey{Name: vnode.Worker}, node)
+		} else {
+			node, err = s.Kube.CoreV1().Nodes().Get(ctx, vnode.Worker, metav1.GetOptions{})
+		}
 		if err != nil {
 			failures = errors.Join(failures, fmt.Errorf("%s: %w", vnode.Worker, err))
 			continue
@@ -136,7 +159,7 @@ func (s ResourceSync) track(ctx context.Context, mode syncMode) error {
 
 		free := max(0, vnode.AvailableNCPUs-vnode.AssignedNCPUs)
 
-		fmt.Printf(
+		fmt.Fprintf(&table,
 			"%-12s %10d %10d %10d %10d %10d %10d %10d\n",
 			node.Name,
 			allocatable,
@@ -154,11 +177,15 @@ func (s ResourceSync) track(ctx context.Context, mode syncMode) error {
 		}
 
 		if target < vnode.AssignedNCPUs {
-			fmt.Printf(
+			fmt.Fprintf(&table,
 				"WARNING: %s target below PBS assigned CPU\n",
 				node.Name,
 			)
 		}
+	}
+
+	if mode != preview || s.report == nil || failures != nil || s.report.changedOrDue(table.String(), time.Now()) {
+		fmt.Print(table.String())
 	}
 
 	if mode == preview || (mode == applyIdle && failures != nil) {

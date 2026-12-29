@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -245,5 +246,59 @@ func TestHAAllowsJobBusy(t *testing.T) {
 	host, err := h.Check(t.Context())
 	if err != nil || host != "primary" {
 		t.Fatalf("job-busy is not an HA failure: %s %v", host, err)
+	}
+}
+
+func TestPreviewCacheIsReadOnly(t *testing.T) {
+	ctx := t.Context()
+	other := syncNode("worker03")
+	other.Spec.Unschedulable = true
+	cache := ctrlfake.NewClientBuilder().WithObjects(syncNode("worker01"), other,
+		syncPod("agent", "worker01", "250m")).Build()
+	direct := fake.NewSimpleClientset()
+	a := &trackerAdmin{nodes: []pbs.VNode{
+		{Name: "k8s-worker01", Worker: "worker01", State: "free", AvailableNCPUs: 8},
+		{Name: "hybrid-worker03", Worker: "worker03", State: "free", AvailableNCPUs: 8},
+	}}
+	s := ResourceSync{Kube: direct, PreviewCache: cache, Admin: a, report: &previewReport{}}
+	if err := s.Sync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	got := strings.Join(strings.Fields(s.report.last), " ")
+	if !strings.Contains(got, "worker01 8000 250 0 8 0 7 8") || !strings.Contains(got, "worker03 8000 0 0 8 0 0 8") {
+		t.Fatal(got)
+	}
+	before := *s.report
+	a.nodes[0], a.nodes[1] = a.nodes[1], a.nodes[0]
+	if err := s.Sync(ctx); err != nil || *s.report != before {
+		t.Fatalf("unstable preview %v %v", err, s.report)
+	}
+	if err := cache.Delete(ctx, other); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Sync(ctx); err == nil {
+		t.Fatal("missing cached node must report failure")
+	}
+	if len(direct.Actions()) != 0 || len(a.writes) != 0 {
+		t.Fatal("preview used direct client or wrote PBS")
+	}
+	if err := cache.Create(ctx, syncNode("worker03")); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.track(ctx, applyIdle); err == nil || len(direct.Actions()) == 0 || len(a.writes) != 0 {
+		t.Fatal("apply must consult direct inventory")
+	}
+	s.Kube = nil
+	if err := s.track(ctx, applyIdle); err == nil || len(a.writes) != 0 {
+		t.Fatal("cache alone must never authorize apply")
+	}
+}
+
+func TestPreviewReportHeartbeat(t *testing.T) {
+	var r previewReport
+	now := time.Now()
+	if !r.changedOrDue("first", now) || r.changedOrDue("first", now.Add(299*time.Second)) ||
+		!r.changedOrDue("first", now.Add(5*time.Minute)) || !r.changedOrDue("changed", now.Add(301*time.Second)) {
+		t.Fatal("expected initial, heartbeat and changed snapshots only")
 	}
 }

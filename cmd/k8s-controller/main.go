@@ -17,7 +17,6 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -218,12 +217,9 @@ func main() {
 	}
 
 	if *interval > 0 {
-		kube, err := kubernetes.NewForConfig(kubeConfig)
-		if err != nil {
-			log.Fatal(err)
+		resources := controller.ResourceSync{
+			PreviewCache: mgr.GetCache(), Admin: local, Reader: local, HA: reconciler.HA,
 		}
-
-		resources := controller.ResourceSync{Kube: kube, Admin: local, Reader: local, HA: reconciler.HA}
 		err = mgr.Add(leaderOnly(
 			func(ctx context.Context) error {
 				return resources.Run(ctx, &syncLock, *interval)

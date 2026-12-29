@@ -7,15 +7,34 @@ import (
 	"time"
 
 	"k8s.io/client-go/kubernetes"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
 	"pbs-next-controller/internal/pbs"
 )
 
 // ResourceSync runs under the leader's shared reconcile lock.
 type ResourceSync struct {
-	Kube   kubernetes.Interface
-	Admin  pbs.NodeAdmin
-	Reader pbs.AllocationReader
-	HA     *HAReadiness
+	// Only the read-only preview may use eventually consistent inventory.
+	PreviewCache client.Reader
+	report       *previewReport
+	Kube         kubernetes.Interface
+	Admin        pbs.NodeAdmin
+	Reader       pbs.AllocationReader
+	HA           *HAReadiness
+}
+
+// Each Run owns its report. Identical snapshots still get a periodic heartbeat.
+type previewReport struct {
+	last string
+	at   time.Time
+}
+
+func (r *previewReport) changedOrDue(table string, now time.Time) bool {
+	if table == r.last && now.Sub(r.at) < 5*time.Minute {
+		return false
+	}
+	r.last, r.at = table, now
+	return true
 }
 
 func (s ResourceSync) Sync(ctx context.Context) error {
@@ -31,6 +50,7 @@ func (s ResourceSync) Run(
 ) error {
 
 	var backoff pbsBackoff
+	s.report = &previewReport{}
 
 	syncOnce := func() bool {
 		lock.Lock()
@@ -42,6 +62,7 @@ func (s ResourceSync) Run(
 
 		err := s.Sync(ctx)
 		if err != nil {
+			*s.report = previewReport{} // Print the first healthy snapshot after recovery.
 			log.Printf("[RESOURCE-SYNC] Skipped or failed: %v", err)
 			return false
 		}
