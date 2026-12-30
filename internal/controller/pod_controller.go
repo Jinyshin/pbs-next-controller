@@ -488,7 +488,9 @@ func (r *PodReconciler) Reconcile(
 		return wait, nil
 	}
 
-	verified, err := r.verifyGatePeers(ctx, node.Name, &initial)
+	// A terminating peer can use only spare capacity, never an early release.
+	hold := gateHold{node: node, incoming: pod, job: &allocation, spare: allocatableMilli - requestedMilli}
+	verified, err := r.verifyGatePeers(ctx, node.Name, &initial, &hold)
 	if err != nil {
 		logger.Error(err, "Gate release blocked")
 		return wait, nil
@@ -501,7 +503,7 @@ func (r *PodReconciler) Reconcile(
 			return wait, nil
 		}
 
-		if !vnode.IsHealthy() ||
+		if !hold.fitsVNode(vnode) || !vnode.IsHealthy() ||
 			vnode.Name != allocation.VNode ||
 			vnode.Worker != allocation.Worker ||
 			vnode.AssignedNCPUs < allocation.NCPUs {
@@ -516,11 +518,15 @@ func (r *PodReconciler) Reconcile(
 	if err := r.Reader.List(ctx, &latest); err != nil {
 		return ctrl.Result{}, fmt.Errorf("refresh pods before gate release: %w", err)
 	}
-	if gateSnapshotCPU(&latest, node.Name, pod) > allocatableMilli {
+	if gateSnapshotCPU(&latest, node.Name, pod) > allocatableMilli-hold.milli {
 		return wait, nil
 	}
 	if err := r.confirmGatePeers(node.Name, &latest, verified); err != nil {
 		logger.V(1).Info("Gate release deferred after peer refresh", "reason", err.Error())
+		return wait, nil
+	}
+
+	if hold.milli != 0 && (r.VNodes == nil || !hold.stillPending(r.HA)) {
 		return wait, nil
 	}
 
@@ -568,6 +574,9 @@ func (r *PodReconciler) Reconcile(
 		return ctrl.Result{}, err
 	}
 
+	if hold.milli != 0 {
+		logger.Info("Gate counted terminal peer CPU", "jobID", id, "peerJobID", hold.peerID, "milliCPU", hold.milli)
+	}
 	logger.Info("Pod scheduling approved",
 		"jobID", id, "worker", allocation.Worker)
 

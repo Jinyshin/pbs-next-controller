@@ -263,15 +263,7 @@ func (r *PodReconciler) readHAAllocation(
 		return uncertain(errors.New("active server changed"))
 	}
 
-	fingerprint := fmt.Sprintf(
-		"%t/%s/%s/%s/%d/%s",
-		missing,
-		allocation.JobID,
-		allocation.PBSState,
-		allocation.Status,
-		allocation.NCPUs,
-		allocation.Worker,
-	)
+	fingerprint := allocationFingerprint(missing, allocation)
 
 	if !r.HA.confirm(key, host, fingerprint) {
 		return pbs.AllocationResult{}, fmt.Errorf(
@@ -281,4 +273,16 @@ func (r *PodReconciler) readHAAllocation(
 	}
 
 	return allocation, readErr
+}
+
+func allocationFingerprint(missing bool, allocation pbs.AllocationResult) string {
+	return fmt.Sprintf(
+		"%t/%s/%s/%s/%d/%s",
+		missing,
+		allocation.JobID,
+		allocation.PBSState,
+		allocation.Status,
+		allocation.NCPUs,
+		allocation.Worker,
+	)
 }
