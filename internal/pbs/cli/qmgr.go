@@ -37,6 +37,9 @@ func (c *Client) UpdateNode(ctx context.Context, change pbs.NodeUpdate) (pbs.VNo
 	if before.IsOffline() {
 		return empty, fmt.Errorf("%w: %s", pbs.ErrVNodeOffline, change.VNode)
 	}
+	if change.RequireIdleK8sOnly && (!before.K8sOnly || before.State != "free" || before.AssignedNCPUs != 0) {
+		return empty, fmt.Errorf("refusing idle sync: %s is no longer free and dedicated to k8s", change.VNode)
+	}
 	if change.NCPUs < before.AssignedNCPUs {
 		return empty, fmt.Errorf("requested total %d is below assigned ncpus %d", change.NCPUs, before.AssignedNCPUs)
 	}
@@ -56,6 +59,9 @@ func (c *Client) UpdateNode(ctx context.Context, change pbs.NodeUpdate) (pbs.VNo
 	}
 	if writeErr != nil || after.AvailableNCPUs != change.NCPUs {
 		return empty, errors.Join(pbs.ErrUncertain, writeErr, fmt.Errorf("vnode %s after qmgr: requested total %d, observed total %d, assigned %d", change.VNode, change.NCPUs, after.AvailableNCPUs, after.AssignedNCPUs))
+	}
+	if change.RequireIdleK8sOnly && (!after.K8sOnly || after.AssignedNCPUs != 0 || after.State != "free") {
+		return empty, fmt.Errorf("%w: %s changed workload type or idle state during sync", pbs.ErrUncertain, change.VNode)
 	}
 	if after.IsOffline() || after.AssignedNCPUs > change.NCPUs {
 		return empty, fmt.Errorf("%w: vnode %s changed during update", pbs.ErrUncertain, change.VNode)

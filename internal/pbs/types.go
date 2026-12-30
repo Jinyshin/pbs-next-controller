@@ -81,6 +81,7 @@ type AllocationResult struct {
 }
 
 type VNode struct {
+	K8sOnly        bool   `json:"-"`
 	Name           string `json:"name"`
 	Worker         string `json:"worker"`
 	Mom            string `json:"mom"`
@@ -100,8 +101,9 @@ func (v VNode) IsOffline() bool {
 }
 
 type NodeUpdate struct {
-	VNode string
-	NCPUs int
+	RequireIdleK8sOnly bool `json:"-"`
+	VNode              string
+	NCPUs              int
 }
 
 // IsHealthy reports whether an existing allocation can be used.

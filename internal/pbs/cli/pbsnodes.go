@@ -99,6 +99,12 @@ func parseNode(name, worker string, raw json.RawMessage) (pbs.VNode, error) {
 		return pbs.VNode{}, fmt.Errorf("resources_available.ncpus: %w", err)
 	}
 	node := pbs.VNode{Name: name, Worker: worker, Mom: data.Mom, State: data.State, AvailableNCPUs: total}
+	// Only an explicit singleton workload type permits idle capacity updates.
+	rawType := data.Available["workload_type"]
+	var single string
+	var types []string
+	node.K8sOnly = (json.Unmarshal(rawType, &single) == nil && single == "k8s") ||
+		(json.Unmarshal(rawType, &types) == nil && len(types) == 1 && types[0] == "k8s")
 	// Missing offline counts default to zero. The tracker skips offline vnodes.
 	if raw, exists := data.Assigned["ncpus"]; exists {
 		node.AssignedNCPUs, err = quantity(raw)

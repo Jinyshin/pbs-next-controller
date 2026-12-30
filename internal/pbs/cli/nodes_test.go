@@ -161,3 +161,28 @@ func TestTargetVNodeIgnoresUnavailableSibling(t *testing.T) {
 		t.Fatalf("node=%+v err=%v", node, err)
 	}
 }
+
+func TestB2WorkloadTypes(t *testing.T) {
+	for _, v := range []string{`"k8s"`, `["k8s"]`, `"pbs,k8s"`, `["pbs","k8s"]`, `"pbs"`, `null`, `[]`, `123`, `["k8s",null]`} {
+		fixture := nodes("8", `"ncpus":0`)
+		fixture.reply = strings.Replace(fixture.reply, `"ncpus":8`, `"ncpus":8,"workload_type":`+v, 1)
+		got, err := scripted(t, fixture).ListNodes(t.Context())
+		if err != nil || len(got) != 1 || got[0].K8sOnly != (v == `"k8s"` || v == `["k8s"]`) {
+			t.Fatal(v, got, err)
+		}
+	}
+}
+
+func TestB2RecheckBeforeWrite(t *testing.T) {
+	for _, v := range []string{`"ncpus":8`, `"ncpus":8,"workload_type":"pbs,k8s"`, `"ncpus":8,"workload_type":"k8s"`} {
+		fixture := nodes("8", `"ncpus":1`)
+		if !strings.HasSuffix(v, `"k8s"`) {
+			fixture = nodes("8", `"ncpus":0`)
+		}
+		fixture.reply = strings.Replace(fixture.reply, `"ncpus":8`, v, 1)
+		_, err := scripted(t, fixture).UpdateNode(t.Context(), pbs.NodeUpdate{VNode: "k8s-worker02", NCPUs: 5, RequireIdleK8sOnly: true})
+		if err == nil {
+			t.Fatal("unsafe write permitted", v)
+		}
+	}
+}

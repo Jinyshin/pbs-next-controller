@@ -172,7 +172,11 @@ func (s ResourceSync) track(ctx context.Context, mode syncMode) error {
 		)
 
 		if target != vnode.AvailableNCPUs {
-			change := pbs.NodeUpdate{VNode: vnode.Name, NCPUs: target}
+			if mode == applyIdle && !vnode.K8sOnly {
+				fmt.Fprintf(&table, "[SYNC] Preserving PBS ncpus on %s: workload_type is not exclusively k8s\n", vnode.Name)
+				continue
+			}
+			change := pbs.NodeUpdate{VNode: vnode.Name, NCPUs: target, RequireIdleK8sOnly: true}
 			changes = append(changes, change)
 		}
 
