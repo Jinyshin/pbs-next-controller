@@ -115,8 +115,17 @@ func (r *PodReconciler) checkActiveAllocations(
 		return err
 	}
 
-	for _, pod := range pods.Items {
-		if !r.managedPod(&pod) {
+	return r.visitActivePods(worker, pods, func(p *corev1.Pod) error {
+		return r.checkActiveAllocation(ctx, p)
+	})
+}
+
+// Apply identical recovery, uncertainty and placement rules to both Gate reads.
+// The visitor checks PBS on the first read and compares versions on the last.
+func (r *PodReconciler) visitActivePods(worker string, pods *corev1.PodList, visit func(*corev1.Pod) error) error {
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if !r.managedPod(pod) {
 			continue
 		}
 
@@ -130,15 +139,15 @@ func (r *PodReconciler) checkActiveAllocations(
 			continue
 		}
 
-		if terminal(&pod) {
-			if controllerutil.ContainsFinalizer(&pod, Finalizer) {
+		if terminal(pod) {
+			if controllerutil.ContainsFinalizer(pod, Finalizer) {
 				return fmt.Errorf(
 					"Pod %s release not confirmed", pod.Name)
 			}
 			continue
 		}
 
-		if hasGate(&pod) {
+		if hasGate(pod) {
 			// Another UID can enter PBS while this one is still gated. Its
 			// unknown placement continues to block gate release on any worker.
 			if pod.Annotations[IntentKey] != "" &&
@@ -150,10 +159,48 @@ func (r *PodReconciler) checkActiveAllocations(
 			continue
 		}
 
-		if err := r.checkActiveAllocation(ctx, &pod); err != nil {
+		if err := visit(pod); err != nil {
 			return err
 		}
 	}
 
+	return nil
+}
+
+// Keep only local peer identities between the two reads, never a cross-reconcile cache.
+type gatePeerVersions map[string]string
+
+func (r *PodReconciler) verifyGatePeers(ctx context.Context, worker string, pods *corev1.PodList) (gatePeerVersions, error) {
+	verified := make(gatePeerVersions)
+	err := r.visitActivePods(worker, pods, func(p *corev1.Pod) error {
+		id := string(p.UID)
+		if id == "" || p.ResourceVersion == "" || verified[id] != "" {
+			return fmt.Errorf("ambiguous active peer %s", p.Name)
+		}
+		if err := r.checkActiveAllocation(ctx, p); err != nil {
+			return err
+		}
+		verified[id] = p.ResourceVersion
+		return nil
+	})
+	return verified, err
+}
+
+// Consume the per-attempt set. New, changed, duplicated or missing peers defer release.
+func (r *PodReconciler) confirmGatePeers(worker string, pods *corev1.PodList, verified gatePeerVersions) error {
+	err := r.visitActivePods(worker, pods, func(p *corev1.Pod) error {
+		id := string(p.UID)
+		if rv, ok := verified[id]; !ok || rv == "" || rv != p.ResourceVersion {
+			return fmt.Errorf("active peer %s changed during gate checks", p.Name)
+		}
+		delete(verified, id)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if len(verified) != 0 {
+		return errors.New("active peer disappeared during gate checks")
+	}
 	return nil
 }

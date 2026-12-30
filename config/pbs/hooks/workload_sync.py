@@ -19,14 +19,19 @@ def workload(job):
 event = pbs.event()
 host = pbs.get_local_nodename()
 with open(pbs.hook_config_filename) as config:
-    hosts = set(json.load(config)["hybrid_vnodes"])
+    policy = json.load(config)
+    hosts = set(policy["hybrid_vnodes"])
+    allowed = policy.get("k8s_enabled_vnodes")
+    # Missing or malformed permissions never open a hybrid host to Kubernetes.
+    if not isinstance(allowed, list) or not all(isinstance(v, str) and v in hosts for v in allowed):
+        allowed = []
 if host in hosts:
     value = "blocked"
     try:
         kinds = {workload(job) for job in event.job_list.values()}
         if not kinds:
-            value = "pbs,k8s"
-        elif kinds in ({"pbs"}, {"k8s"}):
+            value = "pbs,k8s" if host in allowed else "pbs"
+        elif kinds == {"pbs"} or (kinds == {"k8s"} and host in allowed):
             value = kinds.pop()
     except Exception as error:
         pbs.logmsg(pbs.LOG_WARNING, "workload_sync: " + str(error))

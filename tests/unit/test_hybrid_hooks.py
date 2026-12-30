@@ -1,5 +1,7 @@
 """Run the actual hook scripts with an in-memory PBS event and server."""
+import json
 import runpy
+import tempfile
 import sys
 import unittest
 from pathlib import Path
@@ -21,10 +23,15 @@ def job(kind):
 
 class HookTest(unittest.TestCase):
     def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cfg = Path(tmp.name) / "test.json"
+        self.policy = json.loads((HOOKS / "hybrid.json").read_text())
+        self.policy["k8s_enabled_vnodes"] = [HYBRID]
         self.event = SimpleNamespace(accept=Mock(), reject=Mock(side_effect=Rejected))
         self.server = Mock(spec=["vnode", "job"])
         self.pbs = SimpleNamespace(
-            hook_config_filename=str(HOOKS / "hybrid.json"),
+            hook_config_filename=str(self.cfg),
             event=lambda: self.event,
             server=lambda: self.server,
             logmsg=Mock(),
@@ -32,6 +39,7 @@ class HookTest(unittest.TestCase):
         )
 
     def run_hook(self, script):
+        self.cfg.write_text(json.dumps(self.policy))
         with patch.dict(sys.modules, {"pbs": self.pbs}):
             runpy.run_path(str(HOOKS / script))
 
@@ -59,6 +67,24 @@ class GuardTest(HookTest):
 
         if host == HYBRID and peer:
             self.server.job.assert_called_once_with("1.master")
+
+    def test_cordon_denies_even_if_scheduler_is_stale(self):
+        self.policy["k8s_enabled_vnodes"] = []
+        self.event.job = job("k8s")
+        self.event.job.id = "3.master"
+        self.event.job.exec_vnode = f"(k8s-worker01:ncpus=1)+({HYBRID}:ncpus=1)"
+        with self.assertRaises(Rejected):
+            self.run_hook("workload_guard.py")
+        self.assertIn("disabled", self.event.reject.call_args.args[0])
+        self.event.accept.assert_not_called()
+
+    def test_pbs_still_allowed_on_cordon(self):
+        self.policy["k8s_enabled_vnodes"] = []
+        self.check("pbs", job("pbs"))
+
+    def test_dedicated_unaffected(self):
+        self.policy["k8s_enabled_vnodes"] = []
+        self.check("k8s", host="k8s-worker01")
 
     def test_idle_accepts_pbs(self):
         self.check("pbs")
@@ -94,6 +120,22 @@ class SyncTest(HookTest):
         self.run_hook("workload_sync.py")
         self.event.accept.assert_called_once()
         return resources["workload_type"]
+
+    def test_cordon_idle_pbs_only(self):
+        self.policy["k8s_enabled_vnodes"] = []
+        self.assertEqual(self.sync(), "pbs")
+
+    def test_cordon_with_k8s_job_blocks_new_work(self):
+        self.policy["k8s_enabled_vnodes"] = []
+        self.assertEqual(self.sync(job("k8s")), "blocked")
+
+    def test_missing_policy(self):
+        del self.policy["k8s_enabled_vnodes"]
+        self.assertEqual(self.sync(), "pbs")
+
+    def test_malformed_policy(self):
+        self.policy["k8s_enabled_vnodes"] = HYBRID
+        self.assertEqual(self.sync(), "pbs")
 
     def test_idle_allows_both(self):
         self.assertEqual(self.sync(), "pbs,k8s")

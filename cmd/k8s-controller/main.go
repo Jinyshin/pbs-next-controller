@@ -216,6 +216,10 @@ func main() {
 		log.Fatal(err)
 	}
 
+	if err := setupHybridWatch(mgr, reconciler.HA, local.ActiveServer, binDir, reconciler.WorkloadTypeEnabled); err != nil {
+		log.Fatal(err)
+	}
+
 	if *interval > 0 {
 		resources := controller.ResourceSync{
 			PreviewCache: mgr.GetCache(), Admin: local, Reader: local, HA: reconciler.HA,

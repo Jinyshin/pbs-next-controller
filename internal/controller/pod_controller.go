@@ -476,17 +476,20 @@ func (r *PodReconciler) Reconcile(
 		return ctrl.Result{}, fmt.Errorf("node hostname mismatch")
 	}
 
-	requestedMilli, err := r.projectedCPUMilli(ctx, node.Name, pod)
-	if err != nil {
+	// Share one direct, unfiltered list for the early CPU and active allocation checks.
+	var initial corev1.PodList
+	if err := r.Reader.List(ctx, &initial); err != nil {
 		return ctrl.Result{}, fmt.Errorf("list pods before gate release: %w", err)
 	}
+	requestedMilli := gateSnapshotCPU(&initial, node.Name, pod)
 	allocatableMilli := node.Status.Allocatable.Cpu().MilliValue()
 	if requestedMilli > allocatableMilli {
 		logger.Info("Gate release deferred: insufficient CPU", "worker", node.Name, "requestedMilliCPU", requestedMilli, "allocatableMilliCPU", allocatableMilli)
 		return wait, nil
 	}
 
-	if err := r.checkActiveAllocations(ctx, node.Name); err != nil {
+	verified, err := r.verifyGatePeers(ctx, node.Name, &initial)
+	if err != nil {
 		logger.Error(err, "Gate release blocked")
 		return wait, nil
 	}
@@ -509,11 +512,15 @@ func (r *PodReconciler) Reconcile(
 	}
 
 	// Allocation checks can take several PBS calls. Refresh CPU requests before opening the Gate.
-	requestedMilli, err = r.projectedCPUMilli(ctx, node.Name, pod)
-	if err != nil {
+	var latest corev1.PodList
+	if err := r.Reader.List(ctx, &latest); err != nil {
 		return ctrl.Result{}, fmt.Errorf("refresh pods before gate release: %w", err)
 	}
-	if requestedMilli > allocatableMilli {
+	if gateSnapshotCPU(&latest, node.Name, pod) > allocatableMilli {
+		return wait, nil
+	}
+	if err := r.confirmGatePeers(node.Name, &latest, verified); err != nil {
+		logger.V(1).Info("Gate release deferred after peer refresh", "reason", err.Error())
 		return wait, nil
 	}
 

@@ -12,13 +12,18 @@ func podCPUMilli(pod *corev1.Pod) int64 {
 	return requests.Cpu().MilliValue()
 }
 
-// Gate가 해제됐지만 아직 바인딩되지 않은 관리 Pod도 포함한다.
-// PBS 할당량을 따로 더하면 같은 Pod를 두 번 계산하게 된다.
+// Retain a fresh reader for callers that only need a CPU projection.
 func (r *PodReconciler) projectedCPUMilli(ctx context.Context, worker string, incoming *corev1.Pod) (int64, error) {
 	var pods corev1.PodList
 	if err := r.Reader.List(ctx, &pods); err != nil {
 		return 0, err
 	}
+	return gateSnapshotCPU(&pods, worker, incoming), nil
+}
+
+// Gate가 해제됐지만 아직 바인딩되지 않은 관리 Pod도 포함한다.
+// PBS 할당량을 따로 더하면 같은 Pod를 두 번 계산하게 된다.
+func gateSnapshotCPU(pods *corev1.PodList, worker string, incoming *corev1.Pod) int64 {
 	total := podCPUMilli(incoming)
 	for i := range pods.Items {
 		p := &pods.Items[i]
@@ -33,5 +38,5 @@ func (r *PodReconciler) projectedCPUMilli(ctx context.Context, worker string, in
 			total += podCPUMilli(p)
 		}
 	}
-	return total, nil
+	return total
 }

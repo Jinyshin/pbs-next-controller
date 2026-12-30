@@ -1,1 +1,1 @@
-{"hybrid_vnodes": ["hybrid-worker03"]}
+{"hybrid_vnodes":["hybrid-worker03"],"k8s_enabled_vnodes":[]}

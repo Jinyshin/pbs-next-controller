@@ -19,7 +19,12 @@ def workload(job):
 
 def check(event):
     with open(pbs.hook_config_filename) as config:
-        hosts = set(json.load(config)["hybrid_vnodes"])
+        policy = json.load(config)
+        hosts = set(policy["hybrid_vnodes"])
+        allowed = policy.get("k8s_enabled_vnodes")
+        # Missing or malformed permissions never open a hybrid host to Kubernetes.
+        if not isinstance(allowed, list) or not all(isinstance(v, str) and v in hosts for v in allowed):
+            allowed = []
     job = event.job
     targets = set(re.findall(r"(?:^|[+(])([^:()+]+)", str(job.exec_vnode)))
     if not targets or not job.exec_vnode or not hosts:
@@ -29,6 +34,8 @@ def check(event):
         kind = workload(job)
         if not kind:
             return "Missing or ambiguous workload_type on " + host
+        if kind == "k8s" and host not in allowed:
+            return "Kubernetes scheduling disabled on " + host
         vnode = server.vnode(host)
         peers = {entry.strip().split("/")[0] for entry in
                  str(vnode.jobs or "").split(",") if entry.strip()}

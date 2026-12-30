@@ -15,6 +15,60 @@ import (
 	"testing"
 )
 
+type b34CountingReader struct {
+	client.Reader
+	lists int
+	mode  string
+}
+
+func (c *b34CountingReader) List(ctx context.Context, obj client.ObjectList, opts ...client.ListOption) error {
+	if err := c.Reader.List(ctx, obj, opts...); err != nil {
+		return err
+	}
+	pods, ok := obj.(*v1.PodList)
+	if !ok {
+		return nil
+	}
+	c.lists++
+	if len(opts) != 0 {
+		return fmt.Errorf("unexpected Pod LIST filter")
+	}
+	if c.lists != 2 {
+		return nil
+	}
+	for i := range pods.Items {
+		p := &pods.Items[i]
+		if p.Name != "first" {
+			continue
+		}
+		switch c.mode {
+		case "refresh_peer":
+			p.ResourceVersion += "9"
+		case "refresh_missing":
+			pods.Items = append(pods.Items[:i], pods.Items[i+1:]...)
+		case "refresh_system":
+			sys := &v1.Pod{}
+			sys.Name, sys.Namespace, sys.UID = "new", "kube-system", "uid-new"
+			sys.Spec.NodeName = "worker01"
+			req := v1.ResourceList{v1.ResourceCPU: resource.MustParse("1m")}
+			sys.Spec.Containers = []v1.Container{{Name: "side", Resources: v1.ResourceRequirements{Requests: req}}}
+			pods.Items = append(pods.Items, *sys)
+		case "refresh_uncertain":
+			other := p.DeepCopy()
+			other.Name, other.UID = "uncertain", "uid-uncertain"
+			other.Spec.NodeName = ""
+			other.Spec.SchedulingGates = []v1.PodSchedulingGate{{Name: GateName}}
+			other.Annotations = map[string]string{IntentKey: string(other.UID)}
+			other.Status.Phase = v1.PodPending
+			pods.Items = append(pods.Items, *other)
+		case "refresh_fail":
+			return fmt.Errorf("injected second LIST failure")
+		}
+		break
+	}
+	return nil
+}
+
 type gateAllocationReader struct {
 	next    int
 	pending bool
@@ -40,6 +94,9 @@ func TestGateCPUCapacity(t *testing.T) {
 	}{
 		{"waiting", 250, 4, true, true}, {"fits", 250, 3, false, false}, {"exact", 0, 4, false, false}, {"stale", 250, 4, false, true},
 		{"approved_unbound", 250, 4, false, true}, {"exact_with_system", 1000, 3, false, false},
+		{"refresh_peer", 0, 4, false, true}, {"refresh_missing", 0, 4, false, true},
+		{"refresh_system", 0, 4, false, true}, {"refresh_uncertain", 0, 4, false, true},
+		{"refresh_fail", 0, 4, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -102,11 +159,22 @@ func TestGateCPUCapacity(t *testing.T) {
 				objects = append(objects, sub)
 			}
 			c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(sub).WithObjects(objects...).Build()
-			r := &PodReconciler{PlaceholderOwner: "pbsworks", Reader: c, Client: c, Allocation: gateAllocationReader{tc.extra, tc.pending}}
+			counted := &b34CountingReader{Reader: c, mode: tc.name}
+			r := &PodReconciler{PlaceholderOwner: "pbsworks", Reader: counted, Client: c, Allocation: gateAllocationReader{tc.extra, tc.pending}}
 			key := client.ObjectKeyFromObject(next)
 			_, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
-			if err != nil {
-				t.Fatal(err)
+			if (err != nil) != (tc.name == "refresh_fail") {
+				t.Fatalf("unexpected reconcile error: %v", err)
+			}
+			wantLists := 2
+			if tc.pending {
+				wantLists = 0
+			} else if 4000+tc.normal+tc.extra*1000 > 8000 {
+				wantLists = 1
+			}
+			t.Logf("fresh Pod LISTs=%d (want %d)", counted.lists, wantLists)
+			if counted.lists != wantLists {
+				t.Fatalf("unexpected Pod LIST count")
 			}
 			got := &v1.Pod{}
 			if err = c.Get(ctx, key, got); err != nil {
