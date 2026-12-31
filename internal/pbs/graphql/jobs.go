@@ -16,7 +16,10 @@ func (c *Client) SubmitJob(ctx context.Context, req pbs.JobRequest) (pbs.JobID, 
 	if err := req.Validate(); err != nil {
 		return "", fmt.Errorf("%w: %w", pbs.ErrNotStarted, err)
 	}
-	input := buildSubmitInput(req)
+	return c.submitInput(ctx, req, buildSubmitInput(req))
+}
+
+func (c *Client) submitInput(ctx context.Context, req pbs.JobRequest, input map[string]any) (pbs.JobID, error) {
 	var data struct{ CreateJob payload }
 	var tokenUsed string
 	if err := c.execute(ctx, "SubmitJob", submitQuery, map[string]any{"input": input}, &data, &tokenUsed); err != nil {
@@ -49,6 +52,10 @@ func (c *Client) SubmitJob(ctx context.Context, req pbs.JobRequest) (pbs.JobID, 
 const jobPlacementVScatter = 5
 
 func buildSubmitInput(req pbs.JobRequest) map[string]any {
+	return buildTaskInput(req, 1)
+}
+
+func buildTaskInput(req pbs.JobRequest, chunks int) map[string]any {
 	sleepArg := strconv.Itoa(req.SleepSeconds)
 	if req.HoldUntilReleased {
 		sleepArg = "infinity"
@@ -58,24 +65,31 @@ func buildSubmitInput(req pbs.JobRequest) map[string]any {
 	if req.WorkloadType != "" {
 		custom = append(custom, map[string]string{"name": "workload_type", "value": req.WorkloadType})
 	}
+	// PBS applies customResources only to the named task index. A single
+	// entry for task 0 leaves later chunks without a workload type (job 379).
+	// Reuse the immutable resource values, not the per-index map.
+	tasks := make([]map[string]any, chunks)
+	for i := range tasks {
+		tasks[i] = map[string]any{
+			"index":           strconv.Itoa(i),
+			"slots":           req.NCPUs,
+			"customResources": custom,
+		}
+	}
 	input := map[string]any{
 		"name":          req.Name,
 		"queue":         map[string]string{"name": req.Queue},
 		"remoteCommand": "/bin/sleep",
 		"commandArgs":   []string{sleepArg},
 		"resourcesRequested": map[string]any{
-			"taskCount":    map[string]int{"min": 1, "max": 1},
-			"jobPlacement": jobPlacementVScatter,
-			"tasksResources": []map[string]any{{
-				"index":           "0",
-				"slots":           req.NCPUs,
-				"customResources": custom,
-			}},
+			"taskCount":      map[string]int{"min": chunks, "max": chunks},
+			"jobPlacement":   jobPlacementVScatter,
+			"tasksResources": tasks,
 		},
 	}
 
 	if req.HoldUntilReleased {
-		input["rerunnable"] = true
+		input["rerunnable"] = chunks == 1
 		// Keep placeholder stdout/stderr in the private job directory. PBS
 		// removes it at exit without copying files back to the submit host.
 		input["keepFiles"] = true

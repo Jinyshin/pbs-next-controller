@@ -35,6 +35,7 @@ const (
 )
 
 type PodReconciler struct {
+	probe               *scatterProbe
 	WorkloadTypeEnabled bool
 	HA                  *HAReadiness
 	SyncLock            *sync.Mutex
@@ -53,6 +54,20 @@ type PodReconciler struct {
 func hasGate(pod *corev1.Pod) bool {
 	for _, gate := range pod.Spec.SchedulingGates {
 		if gate.Name == GateName {
+			return true
+		}
+	}
+	return false
+}
+
+// A tenant may request a hold but cannot authorize a group. The allocation
+// UID is unknown at CREATE. Until a trusted patch replaces the extra gate
+// with membership, a fresh Pod must not trigger single-Pod submission.
+const scatterPendingGate = "pbs-next.io/group-pending"
+
+func scatterPendingPod(p *corev1.Pod) bool {
+	for _, gate := range p.Spec.SchedulingGates {
+		if gate.Name == scatterPendingGate {
 			return true
 		}
 	}
@@ -94,12 +109,25 @@ func (r *PodReconciler) Reconcile(
 		return ctrl.Result{}, nil
 	}
 
+	// The group owns submission and cleanup. Even an incomplete marker
+	// must never cause a per-member submission or a shared Job deletion.
+	if r.probe != nil && r.probe.member(pod) {
+		return r.reconcileProbe(ctx, pod)
+	}
+	if _, group := pod.Annotations[scatterGroupKey]; group {
+		return ctrl.Result{}, nil
+	}
+
 	if pod.Annotations[DeleteKey] != "" {
 		return ctrl.Result{}, nil
 	}
 
 	id := pbs.JobID(pod.Annotations[JobIDKey])
 	intent := pod.Annotations[IntentKey]
+	// Never shadow an existing submission, recovery or release receipt.
+	if id == "" && intent == "" && scatterPendingPod(pod) {
+		return ctrl.Result{}, nil
+	}
 
 	// An unprovisioned or temporarily unavailable tenant stays gated with
 	// no submit intent or PBS calls. Only waiting Pods retry; no user scan.
@@ -601,10 +629,13 @@ func (r *PodReconciler) SetupWithManager(
 	if r.DynamicTenants != nil && (r.DynamicTenants.Client == nil || r.DynamicTenants.Ready == nil) {
 		return fmt.Errorf("dynamic tenant source must configure Client and Ready")
 	}
-	return ctrl.NewControllerManagedBy(mgr).
+	builder := ctrl.NewControllerManagedBy(mgr).
 		For(&corev1.Pod{}).
-		WithEventFilter(r.podEventFilter()).
-		Complete(r)
+		WithEventFilter(r.podEventFilter())
+	if r.MPIEnabled() {
+		builder.WatchesRawSource(r.probe.mpi)
+	}
+	return builder.Complete(r)
 }
 
 // Watch all namespaces using the existing read-only inventory permission,

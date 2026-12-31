@@ -32,6 +32,24 @@ spec:
   validations:
     - expression: >-
         request.operation != 'CREATE' ||
+        !has(object.metadata.labels) ||
+        !('pbs-next.io/group-pending' in object.metadata.labels) ||
+        (has(object.spec.schedulingGates) &&
+        object.spec.schedulingGates.exists(g,
+        g.name == 'pbs-next.io/group-pending'))
+      message: "A pending group label requires its preparation gate"
+
+    - expression: >-
+        request.operation != 'UPDATE' ||
+        (!('pbs-next.io/group-uid' in variables.oldAnnotations) &&
+        (!has(oldObject.spec.schedulingGates) ||
+        !oldObject.spec.schedulingGates.exists(g,
+        g.name == 'pbs-next.io/group-pending'))) ||
+        object.spec == oldObject.spec
+      message: "Group Pod specs are controller-managed"
+
+    - expression: >-
+        request.operation != 'CREATE' ||
         (has(object.metadata.labels) &&
         'pbs-next.io/managed' in object.metadata.labels &&
         object.metadata.labels['pbs-next.io/managed'] == 'true')

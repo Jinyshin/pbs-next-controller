@@ -40,6 +40,79 @@ spec:
         openAPIV3Schema:
           type: object
           required: ["spec"]
+          x-kubernetes-validations:
+            - rule: >-
+                !has(self.status) || (has(self.spec.chunks)
+                ? !has(self.status.worker) && !has(self.status.vnode) && !has(self.status.nodeUID)
+                : !has(self.status.placements) && !has(self.status.sessionID))
+              message: "Single Pod and vscatter placement fields cannot be mixed"
+            - rule: >-
+                !has(self.spec.chunks) || !has(self.status) ||
+                (has(self.status.placements)
+                ? has(self.status.sessionID) && has(self.status.jobID) &&
+                  self.status.jobID != '' && size(self.status.placements) == self.spec.chunks &&
+                  self.status.placements.all(p, p.ncpus == self.spec.cpu)
+                : !has(self.status.sessionID) &&
+                  (!has(self.status.phase) || !(self.status.phase in ['Allocated', 'Staging', 'LaunchClaimed', 'Running'])))
+              message: "A vscatter placement requires the complete CPU shape, job and session"
+            - rule: >-
+                !has(self.status) ||
+                ((!has(self.status.phase) || !(self.status.phase in ['Staging', 'LaunchClaimed'])) ||
+                has(self.spec.chunks))
+              message: "Only a group can stage or claim a launch"
+            - rule: >-
+                !has(self.status) || (has(self.status.launchClaimed)
+                ? self.status.launchClaimed && has(self.spec.chunks) &&
+                  has(self.status.placements) && has(self.status.phase) &&
+                  self.status.phase in ['LaunchClaimed','Running','Uncertain','Releasing','Released','Failed']
+                : !has(self.status.phase) || self.status.phase != 'LaunchClaimed')
+              message: "A launch claim requires a pinned group"
+            - rule: >-
+                !has(oldSelf.status) || !has(oldSelf.status.launchClaimed) ||
+                (has(self.status) && has(self.status.launchClaimed))
+              message: "A launch claim cannot be removed"
+            - rule: >-
+                !has(self.status) || !has(self.status.launchClaimed) ||
+                (has(oldSelf.status) && (has(oldSelf.status.launchClaimed) ||
+                (has(oldSelf.status.phase) && oldSelf.status.phase == 'Staging' &&
+                 self.status.phase == 'LaunchClaimed')))
+              message: "First launch claim must follow staging"
+            - rule: >-
+                !has(self.status) || !has(self.status.deleteClaimed) ||
+                (self.status.deleteClaimed && has(self.spec.chunks) && has(self.status.placements) &&
+                 has(self.status.phase) && self.status.phase in ['Releasing','Released'])
+              message: "Only a releasing pinned group can claim PBS deletion"
+            - rule: >-
+                !has(oldSelf.status) || !has(oldSelf.status.deleteClaimed) ||
+                (has(self.status) && has(self.status.deleteClaimed))
+              message: "A group delete claim cannot be removed"
+            - rule: >-
+                !has(self.status) || !has(self.status.deleteClaimed) ||
+                (has(oldSelf.status) && (has(oldSelf.status.deleteClaimed) ||
+                (has(oldSelf.status.phase) && oldSelf.status.phase == 'Releasing' &&
+                 self.status.phase == 'Releasing')))
+              message: "Reserve deletion in a separate Releasing update"
+            - rule: >-
+                !has(self.spec.chunks) || !has(oldSelf.status) || !has(oldSelf.status.placements) ||
+                (has(self.status) && has(self.status.placements) &&
+                 self.status.jobID == oldSelf.status.jobID && self.status.sessionID == oldSelf.status.sessionID &&
+                 self.status.placements == oldSelf.status.placements)
+              message: "Pinned group job, session and placements cannot change"
+            - rule: >-
+                !has(self.spec.chunks) || !has(oldSelf.status) || !has(oldSelf.status.phase) ||
+                !(oldSelf.status.phase in ['Releasing','Released']) ||
+                (has(self.status) && has(self.status.phase) &&
+                 (self.status.phase == oldSelf.status.phase || self.status.phase == 'Released'))
+              message: "Group release cannot be reversed"
+            - rule: >-
+                !has(self.spec.chunks) || !has(self.status) || !has(self.status.phase) ||
+                !(self.status.phase in ['Releasing','Released']) ||
+                (has(self.status.placements) && has(oldSelf.status) && has(oldSelf.status.placements) &&
+                 has(oldSelf.status.phase) &&
+                 (self.status.phase == 'Released'
+                 ? oldSelf.status.phase in ['Releasing','Released']
+                 : oldSelf.status.phase in ['Allocated','Staging','LaunchClaimed','Running','Releasing']))
+              message: "Group closure requires a pinned release in progress"
           properties:
             spec:
               type: object
@@ -49,10 +122,39 @@ spec:
                   type: string
                 podUID:
                   type: string
+                chunks:
+                  description: "Optional homogeneous vscatter count. cpu is per chunk. podUID identifies the anchor Pod."
+                  type: integer
+                  minimum: 2
+                  maximum: 1024
+                members:
+                  description: "Immutable rank order. The first member is the anchor. One Pod per chunk."
+                  type: array
+                  x-kubernetes-list-type: atomic
+                  minItems: 2
+                  maxItems: 1024
+                  items:
+                    type: object
+                    required: ["name", "uid"]
+                    properties:
+                      name:
+                        type: string
+                        minLength: 1
+                        maxLength: 253
+                      uid:
+                        type: string
+                        minLength: 1
+                        maxLength: 128
                 cpu:
                   type: integer
                   minimum: 1
               x-kubernetes-validations:
+                - rule: >-
+                    has(self.chunks)
+                    ? has(self.members) && size(self.members) == self.chunks &&
+                      self.members[0].uid == self.podUID && self.members[0].name == self.podName
+                    : !has(self.members)
+                  message: "A group requires one ordered Pod reference per chunk, anchor first"
                 - rule: "self == oldSelf"
                   message: "Allocation spec is immutable"
             status:
@@ -66,6 +168,37 @@ spec:
                   type: string
                 nodeUID:
                   type: string
+                sessionID:
+                  type: integer
+                  minimum: 1
+                placements:
+                  description: "Complete placement in exec_vnode order. Index is the chunk ordinal."
+                  type: array
+                  x-kubernetes-list-type: atomic
+                  minItems: 2
+                  maxItems: 1024
+                  items:
+                    type: object
+                    required: [vnode, worker, nodeUID, ncpus]
+                    properties:
+                      vnode:
+                        type: string
+                        minLength: 1
+                      worker:
+                        type: string
+                        minLength: 1
+                      nodeUID:
+                        type: string
+                        minLength: 1
+                      ncpus:
+                        type: integer
+                        minimum: 1
+                deleteClaimed:
+                  type: boolean
+                  description: "One delete attempt reserved for the whole pinned group. Does not prove PBS completion."
+                launchClaimed:
+                  type: boolean
+                  description: "One-shot controller claim. Does not confirm MPI startup."
                 phase:
                   type: string
                   enum:
@@ -73,6 +206,8 @@ spec:
                     - Submitting
                     - Submitted
                     - Allocated
+                    - Staging
+                    - LaunchClaimed
                     - Running
                     - Releasing
                     - Released

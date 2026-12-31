@@ -34,7 +34,11 @@ func TestTenantFileOnDemand(t *testing.T) {
 	bob := filepath.Join(dir, "bob.jwt")
 	write := func(path, contents string, mode os.FileMode) {
 		t.Helper()
-		if err := os.WriteFile(path+".new", []byte(contents), mode); err != nil {
+		if err := os.WriteFile(path+".new", []byte(contents), 0600); err != nil {
+			t.Fatal(err)
+		}
+		// Set the exact fixture permissions even when the test inherits umask 077.
+		if err := os.Chmod(path+".new", mode); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.Rename(path+".new", path); err != nil {

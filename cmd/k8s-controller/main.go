@@ -212,6 +212,17 @@ func main() {
 		reconciler.HA = controller.NewHAReadiness(local)
 	}
 
+	if raw, ok := os.LookupEnv("PBS_VSCATTER_PROBE"); ok {
+		if err := reconciler.ConfigureScatterProbe(raw); err != nil {
+			log.Fatal(err)
+		}
+		if reconciler.MPIEnabled() {
+			log.Print("VScatter fixed MPI pair enabled for one pinned group")
+		} else {
+			log.Print("VScatter placement probe enabled for one pinned group; no MPI launcher")
+		}
+	}
+
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		log.Fatal(err)
 	}
