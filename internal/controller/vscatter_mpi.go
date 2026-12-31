@@ -16,6 +16,7 @@ const mpiBudget = 40 * time.Second
 // An opt-in in-process event source. Register once before Pod workers
 // start. No additional API watch, periodic wakeup or standby goroutine.
 type mpiDispatch struct {
+	layout string
 	start  func(*mpiAttempt)
 	send   func(context.Context, mpiRequest) string
 	active *mpiAttempt
@@ -57,15 +58,27 @@ func (d *mpiDispatch) Start(ctx context.Context, q workqueue.TypedRateLimitingIn
 	return nil
 }
 
+// Do not collapse an unknown receipt into a successful smaller job.
+func (d *mpiDispatch) accepts(result string) bool {
+	switch d.layout {
+	case "":
+		return result == mpiOK || result == mpiRank73
+	case mpiLayout4:
+		return result == mpiOK4
+	default:
+		return false
+	}
+}
+
 func (d *mpiDispatch) run(task context.Context, a *mpiAttempt) {
 	l := a.launch
-	req := mpiRequest{Allocation: string(l.allocation), ClaimRV: l.claimRV, Job: string(l.job), Session: l.session}
+	req := mpiRequest{Layout: d.layout, Allocation: string(l.allocation), ClaimRV: l.claimRV, Job: string(l.job), Session: l.session}
 	for i, p := range l.ranks {
 		req.Pair[i] = mpiPeer{p.name, string(p.uid), p.version, p.worker, string(p.nodeUID), p.ip.String(), p.containerID}
 	}
 	result := mpiUnknown
 	if task.Err() == nil && time.Until(a.deadline) > mpiBudget-5*time.Second {
-		if reply := d.send(task, req); task.Err() == nil && (reply == mpiOK || reply == mpiRank73) {
+		if reply := d.send(task, req); task.Err() == nil && d.accepts(reply) {
 			result = reply
 		}
 	}
@@ -126,7 +139,7 @@ func (d *mpiDispatch) wait(now time.Time, obj *unstructured.Unstructured, p *cor
 }
 
 func (d *mpiDispatch) outcome(obj *unstructured.Unstructured) string {
-	if d.matches(obj) && (d.result == mpiOK || d.result == mpiRank73) {
+	if d.matches(obj) && d.accepts(d.result) {
 		return d.result
 	}
 	return mpiUnknown

@@ -27,6 +27,7 @@ import (
 const probeNS = "pbs-next-pbsworks"
 
 type probeTest struct {
+	expectedSlots int
 	*releaseFixture
 	cfg                     scatterProbe
 	submits, lists, deletes atomic.Int32
@@ -73,7 +74,7 @@ func (x *probeTest) httpHandler(t testing.TB, w http.ResponseWriter, req *http.R
 		}
 		for i, task := range j.ResourcesRequested.TasksResources {
 			cr := task.CustomResources
-			if task.Index != fmt.Sprint(i) || task.Slots != 1 || len(cr) != 1 || cr[0].Name != "workload_type" || cr[0].Value != "k8s" {
+			if task.Index != fmt.Sprint(i) || task.Slots != x.expectedSlots || len(cr) != 1 || cr[0].Name != "workload_type" || cr[0].Value != "k8s" {
 				t.Errorf("wrong resources for task %d: %+v", i, task)
 			}
 		}
@@ -111,13 +112,38 @@ func (x *probeTest) List(ctx context.Context, list client.ObjectList, opts ...cl
 }
 
 func probeSetup(t testing.TB) *probeTest {
-	x := &probeTest{releaseFixture: newRelease(t)}
+	return probeSetupCPU(t, 1)
+}
+
+func probeSetupCPU(t testing.TB, slots int) *probeTest {
+	t.Helper()
+	x := &probeTest{releaseFixture: newRelease(t), expectedSlots: slots}
 	f := x.f
+	if slots == 2 {
+		f.obj.Object["spec"].(map[string]any)["cpu"] = int64(2)
+		f.a.Request.CPUsPerChunk = 2
+		for i := range f.a.Placements {
+			pin := &f.a.Placements[i]
+			pin.NCPUs = 2
+			vnode := f.v[pin.VNode]
+			vnode.AssignedNCPUs = 2
+			f.v[pin.VNode] = vnode
+		}
+	} else if slots != 1 {
+		t.Fatal("unsupported fixture")
+	}
 	x.cfg = scatterProbe{Namespace: probeNS, AnchorUID: f.p.UID, PeerUID: "d326c773-45d7-493c-abb3-0c269309c310", AllocationUID: "e87a133a-06c2-41fc-97b2-15e7cc609b7c",
 		UID: 1001, GID: 1001, Image: x.profile.image, ImageID: x.profile.imageID}
 	a, b := x.pod(t, "anchor"), x.pod(t, "peer")
 	b.UID = x.cfg.PeerUID
 	for _, p := range []*corev1.Pod{a, b} {
+		if slots == 2 {
+			res := &p.Spec.Containers[0].Resources
+			cpu := res.Requests.Cpu().DeepCopy()
+			cpu.Set(2)
+			res.Requests[corev1.ResourceCPU] = cpu
+			res.Limits[corev1.ResourceCPU] = cpu
+		}
 		p.Namespace = probeNS
 		p.Annotations = map[string]string{scatterGroupKey: string(x.cfg.AllocationUID)}
 	}

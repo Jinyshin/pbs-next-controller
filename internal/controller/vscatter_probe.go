@@ -24,7 +24,8 @@ import (
 // Operator-controlled allowlist for one pre-provisioned pair. This probe
 // stops at the launch barrier unless the one-shot MPI adapter is enabled.
 type scatterProbe struct {
-	AutoMPI                           bool `json:"AutoMPI,omitempty"`
+	MPILayout                         string `json:"MPILayout,omitempty"`
+	AutoMPI                           bool   `json:"AutoMPI,omitempty"`
 	mpi                               *mpiDispatch
 	Namespace                         string
 	AllocationUID, AnchorUID, PeerUID types.UID
@@ -71,15 +72,30 @@ func (r *PodReconciler) ConfigureScatterProbe(raw string) error {
 		(v.RecoverJobID != "" && v.RecoverJobID.Validate() != nil) {
 		return fmt.Errorf("placement probe requires unique pinned UIDs, a trusted local image, HA and JIT tenant routing")
 	}
-	if v.AutoMPI {
-		if v.RecoverJobID != "" || v.Namespace != "pbs-next-pbsworks" || v.UID != 1001 || v.GID != 1001 ||
+	if v.MPILayout != "" && (v.MPILayout != mpiLayout4 || (!v.AutoMPI && v.RecoverJobID == "")) {
+		return fmt.Errorf("unsupported MPI layout or missing execution mode")
+	}
+	if v.AutoMPI || v.MPILayout == mpiLayout4 {
+		if (v.AutoMPI && v.RecoverJobID != "") || v.Namespace != "pbs-next-pbsworks" || v.UID != 1001 || v.GID != 1001 ||
 			v.Image != "localhost/pbs-next-mpi:p3a2-c4af7f588d46" || v.ImageID != "sha256:933c6411014c2ac7487114e816509bb6f8357129a3ff5fba9bb604d10fa81361" {
-			return fmt.Errorf("MPI requires the fixed two-rank lab profile and a fresh group")
+			return fmt.Errorf("MPI requires a pinned lab profile and exclusive mode")
 		}
+	}
+	if v.AutoMPI {
 		v.mpi = newMPIDispatch()
+		v.mpi.layout = v.MPILayout
 	}
 	r.probe = &v
 	return nil
+}
+
+// Each of the two lab profiles uses one CPU per MPI process. Placement
+// still owns exactly two Pods. Only the operator selects the layout.
+func (v *scatterProbe) cpusPerMember() int {
+	if v.MPILayout == mpiLayout4 {
+		return 2
+	}
+	return 1
 }
 
 func (v *scatterProbe) member(p *corev1.Pod) bool {
@@ -88,7 +104,7 @@ func (v *scatterProbe) member(p *corev1.Pod) bool {
 
 func (v *scatterProbe) matches(obj *unstructured.Unstructured, g *scatterGroup) bool {
 	return obj.GetNamespace() == v.Namespace && obj.GetUID() == v.AllocationUID &&
-		g.cpu == 1 && len(g.targets) == 2 && g.targets[0].uid == v.AnchorUID && g.targets[1].uid == v.PeerUID
+		g.cpu == v.cpusPerMember() && len(g.targets) == 2 && g.targets[0].uid == v.AnchorUID && g.targets[1].uid == v.PeerUID
 }
 
 func (v *scatterProbe) resources(p *corev1.Pod) bool {
@@ -96,7 +112,8 @@ func (v *scatterProbe) resources(p *corev1.Pod) bool {
 		return false
 	}
 	c := p.Spec.Containers[0].Resources
-	return len(c.Requests) == 2 && len(c.Limits) == 2 && c.Requests.Cpu().CmpInt64(1) == 0 && c.Limits.Cpu().CmpInt64(1) == 0 &&
+	cpu := int64(v.cpusPerMember())
+	return len(c.Requests) == 2 && len(c.Limits) == 2 && c.Requests.Cpu().CmpInt64(cpu) == 0 && c.Limits.Cpu().CmpInt64(cpu) == 0 &&
 		c.Requests.Memory().CmpInt64(256<<20) == 0 && c.Limits.Memory().CmpInt64(256<<20) == 0
 }
 
@@ -136,6 +153,12 @@ func (r *PodReconciler) reconcileProbe(ctx context.Context, p *corev1.Pod) (ctrl
 	}
 	if v.RecoverJobID != "" && phase != "Submitting" && st["jobID"] != string(v.RecoverJobID) {
 		return done, reconcile.TerminalError(fmt.Errorf("recovery cannot start or replace a job"))
+	}
+	// Four-rank recovery is limited to a consumed launch claim. Never
+	// remove scheduling gates or start a new attempt in recovery mode.
+	if v.MPILayout == mpiLayout4 && v.RecoverJobID != "" &&
+		(st["launchClaimed"] != true || (phase != "LaunchClaimed" && phase != "Releasing" && phase != "Released")) {
+		return done, reconcile.TerminalError(fmt.Errorf("four-rank recovery needs an existing launch claim"))
 	}
 	switch phase {
 	case "Pending":
@@ -183,7 +206,7 @@ func (r *PodReconciler) reconcileProbe(ctx context.Context, p *corev1.Pod) (ctrl
 			return done, err
 		}
 		if launch != nil {
-			ctrl.LoggerFrom(ctx).Info("VScatter probe reached launch barrier", "jobID", launch.job, "session", launch.session, "allocation", launch.allocation, "ranks", len(launch.ranks))
+			ctrl.LoggerFrom(ctx).Info("VScatter probe reached launch barrier", "jobID", launch.job, "session", launch.session, "allocation", launch.allocation, "members", len(launch.ranks), "ranks", len(launch.ranks)*v.cpusPerMember())
 			if v.mpi != nil && ctx.Err() == nil && v.mpi.offer(launch) {
 				return ctrl.Result{RequeueAfter: mpiBudget}, nil
 			}
